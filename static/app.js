@@ -1278,7 +1278,7 @@
       : "";
     $("located-foot-text").textContent = interrupted
       ? (located ? "扫描中断 · 显示已读取的部分结果" : "扫描中断 · 暂无已定位照片")
-      : (located ? "已读取 EXIF 经纬度 · 可在地图上查看" + historyNote : "没有找到带有效 GPS 的照片");
+      : (located ? "已读取 EXIF 经纬度" + historyNote : "没有找到带有效 GPS 的照片");
     if (located === 0) {
       $("results").hidden = true;
       $("no-located").hidden = false;
