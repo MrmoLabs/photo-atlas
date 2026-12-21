@@ -1271,9 +1271,14 @@
     if (reasons.error) parts.push(reasons.error + " 张无法读取");
     $("report-btn-title").textContent = "未定位明细（" + unlocated + " 张）";
     $("report-btn-sub").textContent = parts.join(" · ") || "查看没有位置信息的图片";
+    const historyHits = s.cache_hits || 0;
+    const historyTotal = historyHits + (s.cache_misses || 0);
+    const historyNote = historyHits > 0 && historyTotal > 0
+      ? " · 历史缓存命中 " + historyHits + " / " + historyTotal + " 张"
+      : "";
     $("located-foot-text").textContent = interrupted
       ? (located ? "扫描中断 · 显示已读取的部分结果" : "扫描中断 · 暂无已定位照片")
-      : (located ? "已读取 EXIF 经纬度 · 可在地图上查看" : "没有找到带有效 GPS 的照片");
+      : (located ? "已读取 EXIF 经纬度 · 可在地图上查看" + historyNote : "没有找到带有效 GPS 的照片");
     if (located === 0) {
       $("results").hidden = true;
       $("no-located").hidden = false;

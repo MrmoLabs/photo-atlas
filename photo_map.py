@@ -16,6 +16,7 @@ import math
 import mimetypes
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -64,6 +65,14 @@ THUMB_MAX_SIDE = 560
 PREVIEW_MAX_SIDE = 2000
 IMAGE_CACHE_BYTES = 192 * 1024 * 1024
 SCAN_WORKERS = min(6, max(2, (os.cpu_count() or 4)))
+HISTORY_CACHE_VERSION = 1
+HISTORY_CACHE_FIELDS = ("status", "detail", "lat", "lon", "altitude", "date_taken", "camera")
+HISTORY_CACHE_STATUSES = ("located", "no_gps", "invalid_gps")
+HISTORY_CACHE_BATCH = 256
+HISTORY_CACHE_MAX_ROWS = 200000
+RENDER_DISK_CACHE_VERSION = 1
+RENDER_DISK_CACHE_MB = 512
+_AUTO_CACHE = object()
 
 
 # ---------------------------------------------------------------------------
@@ -124,8 +133,14 @@ def _parse_exif_datetime(exif_ifd, exif):
     return None
 
 
-def inspect_image(path: Path, root: Path):
-    """Read EXIF metadata from one image. Never raises for a bad image."""
+def inspect_image(path: Path, root: Path, history_cache=None):
+    """Read EXIF metadata from one image. Never raises for a bad image.
+
+    When history_cache is supplied, a record for an unchanged file (same
+    absolute path, byte size and mtime_ns) is reused without opening the image.
+    Only successfully inspected metadata statuses are cached; IO errors are
+    retried on every scan so a transient lock or permission issue can recover.
+    """
     try:
         stat = path.stat()
     except OSError as exc:
@@ -141,6 +156,20 @@ def inspect_image(path: Path, root: Path):
         "_abs": str(path),
         "_mtime_ns": stat.st_mtime_ns,
     }
+    if history_cache is not None:
+        cached = history_cache.get(str(path), stat.st_size, stat.st_mtime_ns)
+        if cached is not None:
+            base.update(cached)
+            base["_history_hit"] = True
+            return base
+    base["_history_hit"] = False
+
+    def remember(fields):
+        base.update(fields)
+        if history_cache is not None:
+            history_cache.put(str(path), stat.st_size, stat.st_mtime_ns, base)
+        return base
+
     try:
         with Image.open(path) as img:
             exif = img.getexif()
@@ -167,19 +196,15 @@ def inspect_image(path: Path, root: Path):
         return base
 
     if not gps:
-        base.update({"status": "no_gps", "detail": "图片没有 GPS 元数据"})
-        return base
+        return remember({"status": "no_gps", "detail": "图片没有 GPS 元数据"})
     lat = _gps_degrees(gps, 2, 1)
     lon = _gps_degrees(gps, 4, 3)
     if lat is None or lon is None:
-        base.update({"status": "invalid_gps", "detail": "GPS 字段不完整或无法解析"})
-        return base
+        return remember({"status": "invalid_gps", "detail": "GPS 字段不完整或无法解析"})
     if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
-        base.update({"status": "invalid_gps", "detail": "GPS 数值超出有效范围"})
-        return base
+        return remember({"status": "invalid_gps", "detail": "GPS 数值超出有效范围"})
     if abs(lat) < 1e-9 and abs(lon) < 1e-9:
-        base.update({"status": "invalid_gps", "detail": "GPS 坐标为 (0, 0)，通常是无效占位值"})
-        return base
+        return remember({"status": "invalid_gps", "detail": "GPS 坐标为 (0, 0)，通常是无效占位值"})
 
     altitude = None
     alt_raw = gps.get(6)
@@ -201,8 +226,350 @@ def inspect_image(path: Path, root: Path):
             else:
                 altitude = round(altitude, 2)
 
-    base.update({"status": "located", "lat": round(lat, 8), "lon": round(lon, 8), "altitude": altitude})
-    return base
+    return remember({"status": "located", "lat": round(lat, 8), "lon": round(lon, 8), "altitude": altitude})
+
+
+# ---------------------------------------------------------------------------
+# Persistent local caches: photo history metadata + rendered thumbnails
+# ---------------------------------------------------------------------------
+
+class PhotoHistoryCache:
+    """SQLite cache of parsed EXIF results, local to this machine.
+
+    A row is valid only when the absolute path, byte size and nanosecond mtime
+    all match the file currently on disk. Only normalized inspection fields are
+    stored (never image bytes); write batches are committed at the scan finish.
+    """
+
+    def __init__(self, path, max_rows=HISTORY_CACHE_MAX_ROWS):
+        self.path = Path(path)
+        self.max_rows = max(1, int(max_rows))
+        self._lock = threading.RLock()
+        self._conn = None
+        self._pending = {}
+        self._hits = 0
+        self._misses = 0
+        self._writes = 0
+        self._errors = 0
+        for attempt in range(2):
+            try:
+                self._open()
+                break
+            except (sqlite3.Error, OSError):
+                self._errors += 1
+                if self._conn is not None:
+                    try:
+                        self._conn.close()
+                    except sqlite3.Error:
+                        pass
+                    self._conn = None
+                if attempt == 0:
+                    # A damaged local cache must never block photo scanning:
+                    # keep it aside for diagnostics and recreate a fresh DB.
+                    for suffix in ("", "-wal", "-shm"):
+                        candidate = Path(str(self.path) + suffix)
+                        if candidate.exists():
+                            try:
+                                os.replace(candidate, candidate.with_name(candidate.name + ".corrupt"))
+                            except OSError:
+                                pass
+
+    def _open(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(self.path), timeout=8, check_same_thread=False)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            if version != HISTORY_CACHE_VERSION:
+                conn.execute("DROP TABLE IF EXISTS photo_history")
+                conn.execute(
+                    "CREATE TABLE photo_history ("
+                    "path TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL, "
+                    "status TEXT NOT NULL, metadata TEXT NOT NULL, updated_at REAL NOT NULL)"
+                )
+                conn.execute("PRAGMA user_version = %d" % HISTORY_CACHE_VERSION)
+            else:
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS photo_history ("
+                    "path TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL, "
+                    "status TEXT NOT NULL, metadata TEXT NOT NULL, updated_at REAL NOT NULL)"
+                )
+            conn.commit()
+        except Exception:
+            conn.close()
+            raise
+        self._conn = conn
+
+    @staticmethod
+    def _valid_payload(status, payload):
+        if not isinstance(payload, dict) or payload.get("status") != status:
+            return False
+        if status == "located":
+            lat, lon = payload.get("lat"), payload.get("lon")
+            if (not isinstance(lat, (int, float)) or isinstance(lat, bool)
+                    or not isinstance(lon, (int, float)) or isinstance(lon, bool)
+                    or not math.isfinite(lat) or not math.isfinite(lon)):
+                return False
+        return True
+
+    def get(self, path, size, mtime_ns):
+        with self._lock:
+            if self._conn is None:
+                self._misses += 1
+                return None
+            pending = self._pending.get(path)
+            if pending is not None:
+                row = (pending[1], pending[2], pending[3], pending[4])
+            else:
+                try:
+                    row = self._conn.execute(
+                        "SELECT size, mtime_ns, status, metadata FROM photo_history WHERE path = ?",
+                        (path,),
+                    ).fetchone()
+                except sqlite3.Error:
+                    self._errors += 1
+                    self._misses += 1
+                    return None
+            if (row is None or row[0] != size or row[1] != mtime_ns
+                    or row[2] not in HISTORY_CACHE_STATUSES):
+                self._misses += 1
+                return None
+            try:
+                payload = json.loads(row[3])
+            except (TypeError, ValueError):
+                self._errors += 1
+                self._misses += 1
+                return None
+            if not self._valid_payload(row[2], payload):
+                self._misses += 1
+                return None
+            self._hits += 1
+            return {key: payload[key] for key in HISTORY_CACHE_FIELDS if key in payload}
+
+    def put(self, path, size, mtime_ns, record):
+        status = record.get("status")
+        if status not in HISTORY_CACHE_STATUSES:
+            return
+        payload = {key: record[key] for key in HISTORY_CACHE_FIELDS if record.get(key) is not None}
+        try:
+            encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        except (TypeError, ValueError):
+            self._errors += 1
+            return
+        row = (path, int(size), int(mtime_ns), status, encoded, time.time())
+        with self._lock:
+            if self._conn is None:
+                return
+            self._pending[path] = row
+            if len(self._pending) >= HISTORY_CACHE_BATCH:
+                self._flush_locked()
+
+    def _flush_locked(self):
+        if self._conn is None or not self._pending:
+            return
+        rows = list(self._pending.values())
+        self._pending.clear()
+        try:
+            self._conn.executemany(
+                "INSERT INTO photo_history(path, size, mtime_ns, status, metadata, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(path) DO UPDATE SET size=excluded.size, mtime_ns=excluded.mtime_ns, "
+                "status=excluded.status, metadata=excluded.metadata, updated_at=excluded.updated_at",
+                rows,
+            )
+            self._conn.commit()
+            self._writes += len(rows)
+            count = self._conn.execute("SELECT COUNT(*) FROM photo_history").fetchone()[0]
+            if count > self.max_rows:
+                self._conn.execute(
+                    "DELETE FROM photo_history WHERE path IN "
+                    "(SELECT path FROM photo_history ORDER BY updated_at ASC LIMIT ?)",
+                    (count - self.max_rows,),
+                )
+                self._conn.commit()
+        except sqlite3.Error:
+            self._errors += 1
+            try:
+                self._conn.rollback()
+            except sqlite3.Error:
+                pass
+
+    def flush(self):
+        with self._lock:
+            self._flush_locked()
+
+    def stats(self):
+        with self._lock:
+            entries = 0
+            if self._conn is not None:
+                try:
+                    entries = self._conn.execute("SELECT COUNT(*) FROM photo_history").fetchone()[0]
+                except sqlite3.Error:
+                    self._errors += 1
+            size_bytes = 0
+            for suffix in ("", "-wal", "-shm"):
+                try:
+                    size_bytes += os.path.getsize(str(self.path) + suffix)
+                except OSError:
+                    pass
+            return {
+                "ok": self._conn is not None,
+                "version": HISTORY_CACHE_VERSION,
+                "path": str(self.path),
+                "entries": entries,
+                "pending": len(self._pending),
+                "max_rows": self.max_rows,
+                "bytes": size_bytes,
+                "hits": self._hits,
+                "misses": self._misses,
+                "writes": self._writes,
+                "errors": self._errors,
+            }
+
+    def close(self):
+        with self._lock:
+            self._flush_locked()
+            if self._conn is not None:
+                try:
+                    self._conn.close()
+                except sqlite3.Error:
+                    pass
+                self._conn = None
+
+
+class RenderedImageDiskCache:
+    """Persistent LRU cache for browser-friendly JPEG thumbnails/previews.
+
+    Entries are addressed by a SHA-256 digest over original path, size, mtime_ns,
+    render kind and a format/algorithm version. Cache filenames therefore do
+    not expose photo names, and changing any input automatically misses.
+    """
+
+    KINDS = ("thumb", "preview")
+
+    def __init__(self, root, max_bytes):
+        self.root = Path(root)
+        self.max_bytes = max(0, int(max_bytes))
+        self._lock = threading.RLock()
+        self._entries = OrderedDict()  # "kind/shard/digest.jpg" -> bytes
+        self._total = 0
+        self._hits = 0
+        self._misses = 0
+        self._writes = 0
+        self._errors = 0
+        self._load_existing()
+
+    @staticmethod
+    def digest(path, stat, kind):
+        raw = "\x00".join((
+            os.path.normcase(os.path.abspath(str(path))),
+            str(stat.st_mtime_ns), str(stat.st_size), str(kind), str(RENDER_DISK_CACHE_VERSION),
+        ))
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _relative(kind, digest):
+        return "%s/%s/%s.jpg" % (kind, digest[:2], digest)
+
+    def _load_existing(self):
+        if self.max_bytes <= 0 or not self.root.is_dir():
+            return
+        found = []
+        hexdigits = set("0123456789abcdef")
+        for kind in self.KINDS:
+            base = self.root / kind
+            if not base.is_dir():
+                continue
+            for shard in base.iterdir():
+                if not shard.is_dir() or len(shard.name) != 2 or any(c not in hexdigits for c in shard.name):
+                    continue
+                for item in shard.iterdir():
+                    digest = item.stem.lower()
+                    if (not item.is_file() or item.suffix.lower() != ".jpg" or len(digest) != 64
+                            or not digest.startswith(shard.name) or any(c not in hexdigits for c in digest)):
+                        continue
+                    try:
+                        stat = item.stat()
+                    except OSError:
+                        continue
+                    rel = self._relative(kind, digest)
+                    found.append((stat.st_mtime_ns, rel, stat.st_size))
+        found.sort(key=lambda row: row[0])
+        with self._lock:
+            for _mtime, rel, size in found:
+                self._entries[rel] = size
+                self._total += size
+            self._evict_locked()
+
+    def _evict_locked(self):
+        while self._total > self.max_bytes and self._entries:
+            rel, size = self._entries.popitem(last=False)
+            self._total -= size
+            try:
+                (self.root / rel).unlink()
+            except OSError:
+                pass
+
+    def get(self, path, stat, kind):
+        if self.max_bytes <= 0:
+            self._misses += 1
+            return None
+        rel = self._relative(kind, self.digest(path, stat, kind))
+        with self._lock:
+            if rel not in self._entries:
+                self._misses += 1
+                return None
+            try:
+                data = (self.root / rel).read_bytes()
+            except OSError:
+                self._total -= self._entries.pop(rel, 0)
+                self._misses += 1
+                return None
+            self._entries.move_to_end(rel)
+            self._hits += 1
+            return data
+
+    def put(self, path, stat, kind, data):
+        if self.max_bytes <= 0 or not data:
+            return
+        rel = self._relative(kind, self.digest(path, stat, kind))
+        target = self.root / rel
+        tmp = target.with_name(".%s.%s.%s.part" % (target.name, os.getpid(), threading.get_ident()))
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_bytes(data)
+            os.replace(tmp, target)
+        except OSError:
+            self._errors += 1
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            return
+        with self._lock:
+            old = self._entries.pop(rel, None)
+            if old is not None:
+                self._total -= old
+            self._entries[rel] = len(data)
+            self._total += len(data)
+            self._writes += 1
+            self._evict_locked()
+
+    def stats(self):
+        with self._lock:
+            return {
+                "ok": True,
+                "version": RENDER_DISK_CACHE_VERSION,
+                "path": str(self.root),
+                "entries": len(self._entries),
+                "bytes": self._total,
+                "max_bytes": self.max_bytes,
+                "hits": self._hits,
+                "misses": self._misses,
+                "writes": self._writes,
+                "errors": self._errors,
+            }
 
 
 # ---------------------------------------------------------------------------
@@ -210,7 +577,17 @@ def inspect_image(path: Path, root: Path):
 # ---------------------------------------------------------------------------
 
 class ScanManager:
-    def __init__(self):
+    def __init__(self, history_cache=_AUTO_CACHE, render_cache=_AUTO_CACHE):
+        if history_cache is _AUTO_CACHE:
+            history_cache = PhotoHistoryCache(APP_DIR / "cache" / "photo-history.sqlite3")
+        if render_cache is _AUTO_CACHE:
+            try:
+                render_mb = max(0.0, float(os.environ.get("PHOTO_MAP_RENDER_CACHE_MB", RENDER_DISK_CACHE_MB)))
+            except ValueError:
+                render_mb = RENDER_DISK_CACHE_MB
+            render_cache = RenderedImageDiskCache(APP_DIR / "cache" / "renders", int(render_mb * 1024 * 1024))
+        self._history_cache = history_cache
+        self._render_cache = render_cache
         self._lock = threading.RLock()
         self._token = 0
         self._cancel = None
@@ -218,6 +595,7 @@ class ScanManager:
             "token": 0, "root": None, "state": "idle",
             "total": 0, "processed": 0, "located": 0,
             "no_gps": 0, "invalid_gps": 0, "errors": 0,
+            "cache_hits": 0, "cache_misses": 0,
         }
         self._items = []
         self._unlocated = []
@@ -258,6 +636,7 @@ class ScanManager:
                 "token": token, "root": str(root), "state": "enumerating",
                 "total": 0, "processed": 0, "located": 0,
                 "no_gps": 0, "invalid_gps": 0, "errors": 0,
+                "cache_hits": 0, "cache_misses": 0,
                 "started_at": time.time(),
             }
         threading.Thread(target=self._run, args=(token, root, cancel), daemon=True,
@@ -296,7 +675,7 @@ class ScanManager:
             cancelled = False
             counters = {"located": 0, "no_gps": 0, "invalid_gps": 0, "errors": 0}
             with ThreadPoolExecutor(max_workers=SCAN_WORKERS, thread_name_prefix="exif") as pool:
-                futures = {pool.submit(inspect_image, path, root): path for path in files}
+                futures = {pool.submit(inspect_image, path, root, self._history_cache): path for path in files}
                 for future in as_completed(futures):
                     if cancel.is_set():
                         cancelled = True
@@ -311,12 +690,15 @@ class ScanManager:
                                   "name": path.name, "rel": path.relative_to(root).as_posix(),
                                   "ext": path.suffix.lower(), "size": 0, "_abs": str(path)}
                     results.append(record)
+                    history_hit = bool(record.pop("_history_hit", False))
                     key = "errors" if record.get("status") == "error" else record.get("status", "errors")
                     counters[key] = counters.get(key, 0) + 1
                     with self._lock:
                         if self._token != token:
                             return
                         self._state["processed"] += 1
+                        self._state["cache_hits"] += 1 if history_hit else 0
+                        self._state["cache_misses"] += 0 if history_hit else 1
                         for k, v in counters.items():
                             self._state[k] = v
             if cancelled or cancel.is_set():
@@ -327,8 +709,13 @@ class ScanManager:
             traceback.print_exc()
             self._update(token, state="error", message="扫描时发生错误：%s" % exc,
                          finished_at=time.time())
+        finally:
+            if self._history_cache is not None:
+                self._history_cache.flush()
 
     def _finish(self, token, results, walk_errors, cancelled=False, total_found=None):
+        if self._history_cache is not None:
+            self._history_cache.flush()
         located = sorted((r for r in results if r.get("status") == "located"),
                          key=lambda r: (r["rel"].casefold(), r["rel"]))
         others = sorted((r for r in results if r.get("status") != "located"),
@@ -401,6 +788,17 @@ class ScanManager:
             return dict(self._items[item_id])
 
     # -- on-demand thumbnails / previews -----------------------------------
+    def _remember_image_locked(self, key, data):
+        old = self._image_cache.pop(key, None)
+        if old is not None:
+            self._image_cache_bytes -= len(old)
+        self._image_cache[key] = data
+        self._image_cache.move_to_end(key)
+        self._image_cache_bytes += len(data)
+        while self._image_cache_bytes > IMAGE_CACHE_BYTES and len(self._image_cache) > 1:
+            _, evicted = self._image_cache.popitem(last=False)
+            self._image_cache_bytes -= len(evicted)
+
     def image_bytes(self, token, item_id, kind):
         item = self._item(token, item_id)
         if kind not in ("thumb", "preview"):
@@ -428,21 +826,38 @@ class ScanManager:
                 if cached is not None:
                     return cached
         try:
-            data = render_image(path, THUMB_MAX_SIDE if kind == "thumb" else PREVIEW_MAX_SIDE,
-                                84 if kind == "thumb" else 90)
+            data = None
+            if self._render_cache is not None:
+                data = self._render_cache.get(path, stat, kind)
+            if data is None:
+                data = render_image(path, THUMB_MAX_SIDE if kind == "thumb" else PREVIEW_MAX_SIDE,
+                                    84 if kind == "thumb" else 90)
+                if self._render_cache is not None:
+                    self._render_cache.put(path, stat, kind, data)
             with self._lock:
-                self._image_cache[key] = data
-                self._image_cache.move_to_end(key)
-                self._image_cache_bytes += len(data)
-                while self._image_cache_bytes > IMAGE_CACHE_BYTES and len(self._image_cache) > 1:
-                    _, evicted = self._image_cache.popitem(last=False)
-                    self._image_cache_bytes -= len(evicted)
+                self._remember_image_locked(key, data)
             return data
         finally:
             if leader:
                 with self._inflight_lock:
                     self._inflight.pop(key, None)
                 event.set()
+
+    def cache_stats(self):
+        return {
+            "ok": True,
+            "history": self._history_cache.stats() if self._history_cache is not None else None,
+            "renders": self._render_cache.stats() if self._render_cache is not None else None,
+            "memory_image_cache": {
+                "entries": len(self._image_cache),
+                "bytes": self._image_cache_bytes,
+                "max_bytes": IMAGE_CACHE_BYTES,
+            },
+        }
+
+    def close(self):
+        if self._history_cache is not None:
+            self._history_cache.close()
 
     def original_path(self, token, item_id):
         item = self._item(token, item_id)
@@ -1081,6 +1496,11 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/tile-stats":
                 self._json(HTTPStatus.OK, self.server.tile_cache.stats())
                 return
+            if path == "/api/cache-stats":
+                payload = self.manager.cache_stats()
+                payload["tiles"] = self.server.tile_cache.stats()
+                self._json(HTTPStatus.OK, payload)
+                return
             m = re.match(r"^/tiles/([a-z]+)/(\d+)/(\d+)/(\d+)$", path)
             if m:
                 provider, z, x, y = m.group(1), int(m.group(2)), int(m.group(3)), int(m.group(4))
@@ -1288,6 +1708,8 @@ def main(argv=None):
     parser.add_argument("--ask-folder", action="store_true", help="启动时在终端询问照片文件夹路径（供启动脚本使用）")
     parser.add_argument("--tile-cache-mb", type=float, default=None, metavar="MB",
                         help="本地底图瓦片缓存上限（MB），默认 1024；也可用环境变量 PHOTO_MAP_TILE_CACHE_MB")
+    parser.add_argument("--render-cache-mb", type=float, default=None, metavar="MB",
+                        help="缩略图/大图渲染结果的磁盘缓存上限（MB），默认 512；0 表示关闭，也可用环境变量 PHOTO_MAP_RENDER_CACHE_MB")
     args = parser.parse_args(argv)
     folder = args.folder_opt or args.folder or os.environ.get("PHOTO_MAP_FOLDER") or None
     if args.ask_folder and not folder:
@@ -1309,7 +1731,11 @@ def main(argv=None):
     if not HEIC_SUPPORT:
         print("提示：未加载 HEIC 解码组件，HEIC/HEIF 照片会显示为无法读取。", file=sys.stderr)
 
-    manager = ScanManager()
+    render_cache = None
+    if args.render_cache_mb is not None:
+        render_cache = RenderedImageDiskCache(APP_DIR / "cache" / "renders",
+                                              int(max(0.0, args.render_cache_mb) * 1024 * 1024))
+    manager = ScanManager() if render_cache is None else ScanManager(render_cache=render_cache)
     if folder:
         try:
             manager.start(folder)
@@ -1340,6 +1766,16 @@ def main(argv=None):
     print("  底图瓦片缓存：%s（上限 %.0f MB，已有 %.1f MB / %d 张）" % (
         cache_stats["root"], cache_stats["max_bytes"] / (1024 * 1024),
         cache_stats["bytes"] / (1024 * 1024), cache_stats["entries"]))
+    manager_stats = manager.cache_stats()
+    if manager_stats.get("history"):
+        history_stats = manager_stats["history"]
+        print("  照片历史缓存：%s（已有 %d 条，本次已命中 %d 次 / 未命中 %d 次）" % (
+            history_stats["path"], history_stats["entries"], history_stats["hits"], history_stats["misses"]))
+    if manager_stats.get("renders"):
+        render_stats = manager_stats["renders"]
+        print("  缩略图磁盘缓存：%s（上限 %.0f MB，已有 %.1f MB / %d 张）" % (
+            render_stats["path"], render_stats["max_bytes"] / (1024 * 1024),
+            render_stats["bytes"] / (1024 * 1024), render_stats["entries"]))
     print("=" * 56, flush=True)
     if not (args.no_browser or os.environ.get("PHOTO_MAP_NO_BROWSER")):
         threading.Timer(0.5, lambda: webbrowser.open(url)).start()
@@ -1349,6 +1785,7 @@ def main(argv=None):
         print("\n已停止。")
     finally:
         httpd.server_close()
+        manager.close()
     return 0
 
 
