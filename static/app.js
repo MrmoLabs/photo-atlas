@@ -69,6 +69,9 @@
     scanStartedHere: false,
     pickingFolder: false,
     cancelling: false,
+    basemapAttached: false,
+    hasFittedResults: false,
+    preserveNextView: false,
   };
 
   // =====================================================================
@@ -82,22 +85,35 @@
     attributionControl: true,
     fadeAnimation: true,
   });
-  map.setView([26, 88], 3);
+  map.setView([26, 88], 3, { animate: false });
 
   const baseLayers = {
-    streets: L.tileLayer("https://tile.openstreetmap.de/{z}/{x}/{y}.png", {
+    streets: L.tileLayer("/tiles/streets/{z}/{x}/{y}", {
       minZoom: 2,
       maxZoom: 19,
       maxNativeZoom: 18,
+      updateWhenIdle: true,
+      updateWhenZooming: false,
+      keepBuffer: 4,
       attribution: '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> contributors',
     }),
-    satellite: L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}", {
+    satellite: L.tileLayer("/tiles/satellite/{z}/{x}/{y}", {
       minZoom: 2,
       maxZoom: 19,
+      updateWhenIdle: true,
+      updateWhenZooming: false,
+      keepBuffer: 4,
       attribution: "Tiles &copy; Esri &mdash; Source: Esri, Maxar, Earthstar Geographics, and the GIS User Community",
     }),
   };
-  let currentBase = baseLayers.streets.addTo(map);
+  let currentBase = baseLayers.streets;
+
+  function attachBasemap() {
+    if (!state.basemapAttached) {
+      currentBase.addTo(map);
+      state.basemapAttached = true;
+    }
+  }
 
   Object.values(baseLayers).forEach((layer) => {
     layer.on("loading", () => {
@@ -736,11 +752,12 @@
     });
   }
 
-  function fitAll(items) {
+  function fitAll(items, options) {
     const list = items || state.mapItems;
+    const animate = !(options && options.animate === false);
     if (!list.length) return;
     if (list.length === 1) {
-      map.setView([list[0].lat, list[0].lon], 15, { animate: true });
+      map.setView([list[0].lat, list[0].lon], 15, { animate: animate });
       return;
     }
     const bounds = L.latLngBounds(list.map((p) => [p.lat, p.lon]));
@@ -748,8 +765,8 @@
       paddingTopLeft: [46, 86],
       paddingBottomRight: [68, 112],
       maxZoom: 15,
-      animate: true,
-      duration: 0.6,
+      animate: animate,
+      duration: animate ? 0.6 : 0,
     });
   }
 
@@ -807,7 +824,7 @@
     renderPhotoList(state.filtered);
     if (opts.rebuildMap !== false) rebuildMarkers(matched);
     updateFilterUI();
-    if (opts.fit && matched.length) fitAll(matched);
+    if (opts.fit && matched.length) fitAll(matched, { animate: opts.animateFit !== false });
   }
 
   let searchTimer = null;
@@ -853,12 +870,16 @@
   function setBasemap(name) {
     if (name !== "streets" && name !== "satellite") return;
     if (name === state.basemap) return;
-    map.removeLayer(currentBase);
+    const attached = map.hasLayer(currentBase) || state.basemapAttached;
+    if (map.hasLayer(currentBase)) map.removeLayer(currentBase);
     currentBase = baseLayers[name];
     state.basemap = name;
     state.tileErrors = 0;
     $("tile-warning").hidden = true;
-    currentBase.addTo(map);
+    if (attached) {
+      currentBase.addTo(map);
+      state.basemapAttached = true;
+    }
     document.querySelectorAll("[data-basemap]").forEach((btn) => {
       const on = btn.dataset.basemap === name;
       btn.classList.toggle("active", on);
@@ -1219,6 +1240,8 @@
 
   function renderOutcome() {
     const s = state.status || {};
+    const shouldFit = !state.preserveNextView;
+    state.preserveNextView = false;
     $("progress-panel").hidden = true;
     $("idle-panel").hidden = true;
     $("welcome-overlay").hidden = true;
@@ -1281,7 +1304,8 @@
     $("no-located").hidden = true;
     $("map-empty").hidden = true;
     $("results").hidden = false;
-    applyFilter({ fit: true });
+    applyFilter({ fit: shouldFit, animateFit: state.hasFittedResults });
+    if (shouldFit) state.hasFittedResults = true;
     if (window.innerWidth <= 880) setSidebarCollapsed(true);
   }
 
@@ -1382,6 +1406,10 @@
 
   $("cancel-scan-btn").addEventListener("click", cancelScan);
 
+  function normalizeFolderForCompare(value) {
+    return String(value || "").trim().replace(/\//g, "\\").replace(/\\+$/g, "").toLowerCase();
+  }
+
   $("scan-form").addEventListener("submit", async (event) => {
     event.preventDefault();
     if (state.submitting) return;
@@ -1412,6 +1440,10 @@
       state.scanStartedHere = true;
       state.token = data.token;
       $("folder-input").value = data.root || raw;
+      // Re-scanning the same folder keeps the current map position/zoom;
+      // switching to another folder gets a fresh fit to its photos.
+      state.preserveNextView = !!(state.loadedToken && state.items.length && state.root && data.root
+        && normalizeFolderForCompare(state.root) === normalizeFolderForCompare(data.root));
       resetForScan();
       await handleStatus(data);
     } catch (err) {
@@ -1450,13 +1482,16 @@
         state.token = s.token;
         if (window.innerWidth <= 880) setSidebarCollapsed(true);
         await loadResult(s.token);
+        attachBasemap();
       } else if (s.state === "scanning" || s.state === "enumerating") {
         state.token = s.token;
         if (window.innerWidth <= 880) setSidebarCollapsed(true);
         showScanning(s);
+        attachBasemap();
         schedulePoll(220);
       } else {
         showIdle();
+        attachBasemap();
       }
     } catch (err) {
       showIdle();

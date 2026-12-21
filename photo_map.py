@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import io
 import json
 import math
@@ -745,14 +746,258 @@ class ReverseGeocoder:
             event.set()
 
 
+class TileFetchError(RuntimeError):
+    """A basemap tile could not be loaded from its upstream server."""
+
+
+TILE_PROVIDERS = {
+    "streets": {
+        "url": "https://tile.openstreetmap.de/{z}/{x}/{y}.png",
+        "ext": "png",
+        "content_type": "image/png",
+        "max_zoom": 18,
+    },
+    "satellite": {
+        "url": "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+        "ext": "jpg",
+        "content_type": "image/jpeg",
+        "max_zoom": 19,
+    },
+}
+DEFAULT_TILE_CACHE_MB = 1024
+
+
+class TileCache:
+    """Polite on-demand basemap proxy with a persistent disk LRU cache.
+
+    Only the two whitelisted providers and valid slippy-map coordinates can be
+    requested. Tiles are fetched on a cache miss, stored atomically under
+    cache/tiles, and the least-recently-used files are evicted when over quota.
+    """
+
+    def __init__(self, root, max_bytes, fetcher=None):
+        self.root = Path(root)
+        self.max_bytes = max(0, int(max_bytes))
+        self._lock = threading.RLock()
+        self._inflight_lock = threading.Lock()
+        self._inflight = {}
+        self._gate = threading.Semaphore(6)
+        self._entries = OrderedDict()  # (provider, z, x, y) -> bytes
+        self._total = 0
+        self._hits = 0
+        self._misses = 0
+        self._errors = 0
+        self._fetcher = fetcher or self._download_tile
+        self._load_existing()
+
+    def _load_existing(self):
+        found = []
+        if self.max_bytes <= 0:
+            return  # disk caching disabled; leave any existing cache untouched
+        if self.root.is_dir():
+            for provider, cfg in TILE_PROVIDERS.items():
+                base = self.root / provider
+                if not base.is_dir():
+                    continue
+                for zdir in base.iterdir():
+                    if not zdir.is_dir() or not zdir.name.isdigit():
+                        continue
+                    z = int(zdir.name)
+                    if z > cfg["max_zoom"]:
+                        continue
+                    for xdir in zdir.iterdir():
+                        if not xdir.is_dir() or not xdir.name.isdigit():
+                            continue
+                        x = int(xdir.name)
+                        n = 1 << z
+                        if x >= n:
+                            continue
+                        for tile_file in xdir.iterdir():
+                            if (not tile_file.is_file() or tile_file.suffix.lower() != "." + cfg["ext"]
+                                    or not tile_file.stem.isdigit()):
+                                continue
+                            y = int(tile_file.stem)
+                            if y >= n:
+                                continue
+                            try:
+                                stat = tile_file.stat()
+                            except OSError:
+                                continue
+                            found.append((stat.st_mtime_ns, (provider, z, x, y), stat.st_size))
+        found.sort(key=lambda item: item[0])  # oldest first = evicted first
+        for _mtime, key, size in found:
+            self._entries[key] = size
+            self._total += size
+        with self._lock:
+            self._evict_locked()
+
+    def _path(self, provider, z, x, y):
+        return self.root / provider / str(z) / str(x) / ("%d.%s" % (y, TILE_PROVIDERS[provider]["ext"]))
+
+    @staticmethod
+    def validate(provider, z, x, y):
+        if provider not in TILE_PROVIDERS:
+            raise ValueError("不支持的底图")
+        if z < 0 or z > TILE_PROVIDERS[provider]["max_zoom"]:
+            raise ValueError("底图缩放级别超出范围")
+        n = 1 << z
+        if x < 0 or y < 0 or x >= n or y >= n:
+            raise ValueError("底图坐标超出范围")
+
+    @staticmethod
+    def etag(data):
+        return '"tile-%s"' % hashlib.sha1(data).hexdigest()[:20]
+
+    def _read_cached_locked(self, key):
+        if key not in self._entries:
+            return None  # includes disk caching disabled (max_bytes <= 0)
+        path = self._path(*key)
+        try:
+            data = path.read_bytes()
+        except OSError:
+            if key in self._entries:
+                self._total -= self._entries.pop(key)
+            return None
+        self._entries.move_to_end(key)
+        return data
+
+    def _evict_locked(self):
+        while self._total > self.max_bytes and self._entries:
+            old_key, size = self._entries.popitem(last=False)
+            self._total -= size
+            try:
+                self._path(*old_key).unlink()
+            except OSError:
+                pass
+
+    def _store(self, key, data):
+        if self.max_bytes <= 0:
+            return
+        path = self._path(*key)
+        tmp = path.with_name(".%s.%s.%s.part" % (path.name, os.getpid(), threading.get_ident()))
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_bytes(data)
+            os.replace(tmp, path)
+        except OSError:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            return
+        with self._lock:
+            old = self._entries.pop(key, None)
+            if old is not None:
+                self._total -= old
+            self._entries[key] = len(data)
+            self._total += len(data)
+            self._evict_locked()
+
+    def _download_tile(self, provider, z, x, y):
+        cfg = TILE_PROVIDERS[provider]
+        url = cfg["url"].format(z=z, x=x, y=y)
+        request = urllib.request.Request(url, headers={
+            "User-Agent": "PhotoAtlasLocal/1.2 (local personal photo map; on-demand tile cache)",
+            "Accept": "image/png,image/jpeg,image/*;q=0.8",
+        })
+        last_error = "底图服务暂时不可用"
+        for attempt in range(2):
+            try:
+                with self._gate:
+                    with urllib.request.urlopen(request, timeout=15) as response:
+                        content_type = (response.headers.get_content_type() or "").lower()
+                        data = response.read(8 * 1024 * 1024 + 1)
+                if data and len(data) <= 8 * 1024 * 1024 and content_type.startswith("image/"):
+                    return data
+                last_error = "底图服务返回了无效的瓦片数据"
+            except urllib.error.HTTPError as exc:
+                last_error = "底图服务返回 HTTP %d" % exc.code
+                if exc.code not in (429, 500, 502, 503, 504):
+                    break
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                last_error = "无法连接底图服务（%s）" % type(exc).__name__
+            if attempt == 0:
+                time.sleep(0.4)
+        raise TileFetchError(last_error)
+
+    def get(self, provider, z, x, y):
+        """Return (bytes, content_type, state, etag); state is HIT or MISS."""
+        self.validate(provider, z, x, y)
+        key = (provider, z, x, y)
+        with self._lock:
+            data = self._read_cached_locked(key)
+            if data is not None:
+                self._hits += 1
+                return data, TILE_PROVIDERS[provider]["content_type"], "HIT", self.etag(data)
+        with self._inflight_lock:
+            event = self._inflight.get(key)
+            leader = event is None
+            if leader:
+                event = threading.Event()
+                self._inflight[key] = event
+        if not leader:
+            event.wait(timeout=25)
+            with self._lock:
+                data = self._read_cached_locked(key)
+                if data is not None:
+                    self._hits += 1
+                    return data, TILE_PROVIDERS[provider]["content_type"], "HIT", self.etag(data)
+            raise TileFetchError("底图瓦片加载超时")
+        try:
+            try:
+                data = self._fetcher(provider, z, x, y)
+                if not isinstance(data, (bytes, bytearray)) or not data:
+                    raise TileFetchError("底图服务返回了空的瓦片")
+            except TileFetchError:
+                with self._lock:
+                    self._errors += 1
+                raise
+            except Exception as exc:
+                with self._lock:
+                    self._errors += 1
+                raise TileFetchError("加载底图瓦片失败（%s）" % type(exc).__name__)
+            data = bytes(data)
+            self._store(key, data)
+            with self._lock:
+                self._misses += 1
+            return data, TILE_PROVIDERS[provider]["content_type"], "MISS", self.etag(data)
+        finally:
+            with self._inflight_lock:
+                self._inflight.pop(key, None)
+            event.set()
+
+    def stats(self):
+        with self._lock:
+            return {
+                "ok": True,
+                "entries": len(self._entries),
+                "bytes": self._total,
+                "max_bytes": self.max_bytes,
+                "hits": self._hits,
+                "misses": self._misses,
+                "errors": self._errors,
+                "root": str(self.root),
+            }
+
+
 class PhotoMapServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = False
 
-    def __init__(self, address, manager):
+    def __init__(self, address, manager, tile_cache_dir=None, tile_cache_bytes=None):
         self.manager = manager
         self.folder_picker = FolderPicker()
         self.geocoder = ReverseGeocoder()
+        if tile_cache_bytes is None:
+            try:
+                tile_cache_mb = max(0.0, float(os.environ.get("PHOTO_MAP_TILE_CACHE_MB", DEFAULT_TILE_CACHE_MB)))
+            except ValueError:
+                tile_cache_mb = DEFAULT_TILE_CACHE_MB
+            tile_cache_bytes = int(tile_cache_mb * 1024 * 1024)
+        if tile_cache_dir is None:
+            tile_cache_dir = os.environ.get("PHOTO_MAP_TILE_CACHE_DIR") or None
+        self.tile_cache = TileCache(Path(tile_cache_dir) if tile_cache_dir else APP_DIR / "cache" / "tiles",
+                                    tile_cache_bytes)
         super().__init__(address, Handler)
 
     def handle_error(self, request, client_address):
@@ -832,6 +1077,35 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/api/status":
                 self._json(HTTPStatus.OK, self.manager.status())
+                return
+            if path == "/api/tile-stats":
+                self._json(HTTPStatus.OK, self.server.tile_cache.stats())
+                return
+            m = re.match(r"^/tiles/([a-z]+)/(\d+)/(\d+)/(\d+)$", path)
+            if m:
+                provider, z, x, y = m.group(1), int(m.group(2)), int(m.group(3)), int(m.group(4))
+                try:
+                    data, content_type, cache_state, etag = self.server.tile_cache.get(provider, z, x, y)
+                except ValueError as exc:
+                    self._error(HTTPStatus.NOT_FOUND, str(exc))
+                    return
+                except TileFetchError as exc:
+                    self._error(HTTPStatus.BAD_GATEWAY, str(exc))
+                    return
+                cache_headers = {
+                    "Cache-Control": "public, max-age=2592000, immutable",
+                    "ETag": etag,
+                    "X-Tile-Cache": cache_state,
+                }
+                if self.headers.get("If-None-Match") == etag:
+                    self.send_response(HTTPStatus.NOT_MODIFIED)
+                    for key, value in cache_headers.items():
+                        self.send_header(key, value)
+                    self.end_headers()
+                    return
+                self._headers(HTTPStatus.OK, content_type, len(data), cache_headers)
+                if self.command != "HEAD":
+                    self.wfile.write(data)
                 return
             if path == "/api/result":
                 try:
@@ -1012,6 +1286,8 @@ def main(argv=None):
     parser.add_argument("--port", "-p", type=int, default=8765, help="本地端口，默认 8765")
     parser.add_argument("--no-browser", action="store_true", help="启动后不自动打开浏览器")
     parser.add_argument("--ask-folder", action="store_true", help="启动时在终端询问照片文件夹路径（供启动脚本使用）")
+    parser.add_argument("--tile-cache-mb", type=float, default=None, metavar="MB",
+                        help="本地底图瓦片缓存上限（MB），默认 1024；也可用环境变量 PHOTO_MAP_TILE_CACHE_MB")
     args = parser.parse_args(argv)
     folder = args.folder_opt or args.folder or os.environ.get("PHOTO_MAP_FOLDER") or None
     if args.ask_folder and not folder:
@@ -1042,10 +1318,13 @@ def main(argv=None):
             return 2
 
     port_start = max(1, args.port)
+    tile_cache_bytes = None
+    if args.tile_cache_mb is not None:
+        tile_cache_bytes = int(max(0.0, args.tile_cache_mb) * 1024 * 1024)
     httpd = None
     for port in range(port_start, port_start + 30):
         try:
-            httpd = PhotoMapServer(("127.0.0.1", port), manager)
+            httpd = PhotoMapServer(("127.0.0.1", port), manager, tile_cache_bytes=tile_cache_bytes)
             break
         except OSError:
             continue
@@ -1057,6 +1336,10 @@ def main(argv=None):
     print("  %s 已启动" % APP_NAME)
     print("  浏览器访问：%s" % url)
     print("  仅在本机运行，不会上传照片。按 Ctrl+C 结束。")
+    cache_stats = httpd.tile_cache.stats()
+    print("  底图瓦片缓存：%s（上限 %.0f MB，已有 %.1f MB / %d 张）" % (
+        cache_stats["root"], cache_stats["max_bytes"] / (1024 * 1024),
+        cache_stats["bytes"] / (1024 * 1024), cache_stats["entries"]))
     print("=" * 56, flush=True)
     if not (args.no_browser or os.environ.get("PHOTO_MAP_NO_BROWSER")):
         threading.Timer(0.5, lambda: webbrowser.open(url)).start()
