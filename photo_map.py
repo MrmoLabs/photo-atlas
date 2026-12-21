@@ -1,0 +1,1073 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""照片地图：递归扫描文件夹，把带 EXIF GPS 的照片标注在本地网页地图上。
+
+只读取照片，不修改、不移动、不上传任何原始文件。
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import io
+import json
+import math
+import mimetypes
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+import traceback
+import urllib.error
+import urllib.request
+import warnings
+import webbrowser
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import quote, unquote, urlencode, urlparse
+
+
+APP_DIR = Path(__file__).resolve().parent
+STATIC_DIR = (APP_DIR / "static").resolve()
+VENDOR_DIR = APP_DIR / "vendor"
+if VENDOR_DIR.is_dir():
+    sys.path.insert(0, str(VENDOR_DIR))
+
+try:
+    import pillow_heif
+
+    pillow_heif.register_heif_opener()
+    HEIC_SUPPORT = True
+except Exception:  # pragma: no cover - optional dependency
+    HEIC_SUPPORT = False
+
+from PIL import Image, ImageOps, ExifTags  # noqa: E402
+
+# Broken EXIF blocks in some real-world photos produce noisy Pillow warnings;
+# they are already reported per file through the scan report.
+warnings.filterwarnings("ignore", module=r"PIL(\..*)?")
+
+
+APP_NAME = "照片地图"
+IMAGE_EXTENSIONS = {
+    ".jpg", ".jpeg", ".jpe", ".jfif", ".png", ".webp", ".heic", ".heif",
+    ".tif", ".tiff", ".bmp", ".gif", ".avif",
+}
+THUMB_MAX_SIDE = 560
+PREVIEW_MAX_SIDE = 2000
+IMAGE_CACHE_BYTES = 192 * 1024 * 1024
+SCAN_WORKERS = min(6, max(2, (os.cpu_count() or 4)))
+
+
+# ---------------------------------------------------------------------------
+# EXIF helpers
+# ---------------------------------------------------------------------------
+
+def _as_text(value):
+    if value is None:
+        return None
+    if isinstance(value, bytes):
+        return value.decode("utf-8", "replace").strip("\x00 ").strip()
+    return str(value).strip("\x00 ").strip()
+
+
+def _as_float(value):
+    try:
+        number = float(value)
+    except (TypeError, ValueError, ZeroDivisionError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _gps_degrees(gps, value_key, ref_key):
+    """Convert EXIF GPS DMS rationals to signed decimal degrees."""
+    raw = gps.get(value_key)
+    if raw is None:
+        return None
+    try:
+        parts = list(raw)
+        if len(parts) != 3:
+            return None
+        degrees, minutes, seconds = (_as_float(p) for p in parts)
+    except TypeError:
+        return None
+    if None in (degrees, minutes, seconds):
+        return None
+    if not (0 <= minutes < 60 and 0 <= seconds < 60):
+        return None
+    value = abs(degrees) + minutes / 60.0 + seconds / 3600.0
+    ref = (_as_text(gps.get(ref_key)) or "").upper()[:1]
+    if ref in ("S", "W") or (degrees < 0):
+        value = -value
+    return value
+
+
+def _parse_exif_datetime(exif_ifd, exif):
+    for raw in (
+        exif_ifd.get(36867),  # DateTimeOriginal
+        exif_ifd.get(36868),  # DateTimeDigitized
+        exif.get(306),        # DateTime (IFD0)
+    ):
+        text = _as_text(raw)
+        if not text:
+            continue
+        m = re.match(r"^(\d{4}):(\d{2}):(\d{2})[ T](\d{2}):(\d{2}):(\d{2})", text)
+        if m:
+            return "%s-%s-%s %s:%s:%s" % m.groups()
+    return None
+
+
+def inspect_image(path: Path, root: Path):
+    """Read EXIF metadata from one image. Never raises for a bad image."""
+    try:
+        stat = path.stat()
+    except OSError as exc:
+        return {"status": "error", "detail": "无法访问文件：%s" % exc}
+
+    rel = path.relative_to(root).as_posix()
+    base = {
+        "name": path.name,
+        "rel": rel,
+        "ext": path.suffix.lower(),
+        "size": stat.st_size,
+        "file_modified": datetime.fromtimestamp(stat.st_mtime).astimezone().isoformat(timespec="seconds"),
+        "_abs": str(path),
+        "_mtime_ns": stat.st_mtime_ns,
+    }
+    try:
+        with Image.open(path) as img:
+            exif = img.getexif()
+            gps = exif.get_ifd(ExifTags.IFD.GPSInfo) if exif else {}
+            try:
+                exif_ifd = exif.get_ifd(ExifTags.IFD.Exif) if exif else {}
+            except Exception:
+                exif_ifd = {}
+            base["date_taken"] = _parse_exif_datetime(exif_ifd, exif)
+            make = _as_text(exif.get(271)) if exif else None
+            model = _as_text(exif.get(272)) if exif else None
+            camera = " ".join(x for x in (make, model) if x)
+            if camera:
+                base["camera"] = camera[:120]
+    except Exception as exc:  # corrupt / unsupported / locked
+        detail = "%s: %s" % (type(exc).__name__, str(exc))
+        # Some Pillow errors embed repr(filename) with doubled backslashes.
+        # Strip absolute locations before sending the message to the browser.
+        for variant in sorted({str(path), str(path).replace("\\", "\\\\")}, key=len, reverse=True):
+            detail = detail.replace(variant, path.name)
+        for variant in sorted({str(root), str(root).replace("\\", "\\\\")}, key=len, reverse=True):
+            detail = detail.replace(variant, "")
+        base.update({"status": "error", "detail": detail[:200]})
+        return base
+
+    if not gps:
+        base.update({"status": "no_gps", "detail": "图片没有 GPS 元数据"})
+        return base
+    lat = _gps_degrees(gps, 2, 1)
+    lon = _gps_degrees(gps, 4, 3)
+    if lat is None or lon is None:
+        base.update({"status": "invalid_gps", "detail": "GPS 字段不完整或无法解析"})
+        return base
+    if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+        base.update({"status": "invalid_gps", "detail": "GPS 数值超出有效范围"})
+        return base
+    if abs(lat) < 1e-9 and abs(lon) < 1e-9:
+        base.update({"status": "invalid_gps", "detail": "GPS 坐标为 (0, 0)，通常是无效占位值"})
+        return base
+
+    altitude = None
+    alt_raw = gps.get(6)
+    if alt_raw is not None:
+        altitude = _as_float(alt_raw)
+        if altitude is not None:
+            try:
+                alt_ref = gps.get(5, 0)
+                if isinstance(alt_ref, bytes):
+                    alt_ref = alt_ref[0] if alt_ref else 0
+                elif isinstance(alt_ref, str):
+                    alt_ref = int(alt_ref.strip() or 0)
+                if int(alt_ref or 0) == 1:
+                    altitude = -abs(altitude)
+            except (TypeError, ValueError):
+                pass
+            if not (-12000.0 <= altitude <= 120000.0):
+                altitude = None
+            else:
+                altitude = round(altitude, 2)
+
+    base.update({"status": "located", "lat": round(lat, 8), "lon": round(lon, 8), "altitude": altitude})
+    return base
+
+
+# ---------------------------------------------------------------------------
+# Scan manager + thumbnail cache
+# ---------------------------------------------------------------------------
+
+class ScanManager:
+    def __init__(self):
+        self._lock = threading.RLock()
+        self._token = 0
+        self._cancel = None
+        self._state = {
+            "token": 0, "root": None, "state": "idle",
+            "total": 0, "processed": 0, "located": 0,
+            "no_gps": 0, "invalid_gps": 0, "errors": 0,
+        }
+        self._items = []
+        self._unlocated = []
+        self._abs_by_id = []
+        self._image_cache = OrderedDict()
+        self._image_cache_bytes = 0
+        self._inflight = {}
+        self._inflight_lock = threading.Lock()
+
+    # -- scanning -----------------------------------------------------------
+    def start(self, raw_folder: str) -> dict:
+        if not isinstance(raw_folder, str) or not raw_folder.strip():
+            raise ValueError("请输入照片文件夹路径")
+        cleaned = os.path.expandvars(raw_folder.strip().strip('"').strip("'"))
+        if not cleaned:
+            raise ValueError("请输入照片文件夹路径")
+        candidate = Path(cleaned).expanduser()
+        try:
+            root = candidate.resolve(strict=True)
+        except FileNotFoundError:
+            raise ValueError("找不到这个文件夹：%s" % raw_folder.strip())
+        except OSError as exc:
+            raise ValueError("无法访问这个路径：%s" % exc)
+        if not root.is_dir():
+            raise ValueError("这个路径不是文件夹：%s" % root)
+
+        with self._lock:
+            if self._cancel is not None:
+                self._cancel.set()
+            self._token += 1
+            token = self._token
+            cancel = threading.Event()
+            self._cancel = cancel
+            self._items = []
+            self._unlocated = []
+            self._abs_by_id = []
+            self._state = {
+                "token": token, "root": str(root), "state": "enumerating",
+                "total": 0, "processed": 0, "located": 0,
+                "no_gps": 0, "invalid_gps": 0, "errors": 0,
+                "started_at": time.time(),
+            }
+        threading.Thread(target=self._run, args=(token, root, cancel), daemon=True,
+                         name="scan-%d" % token).start()
+        return self.status(token)
+
+    def _update(self, token, **fields):
+        with self._lock:
+            if self._token == token:
+                self._state.update(fields)
+
+    def _run(self, token, root: Path, cancel: threading.Event):
+        try:
+            files = []
+            walk_errors = []
+
+            def on_error(exc):
+                walk_errors.append(str(exc))
+
+            for dirpath, dirnames, filenames in os.walk(root, followlinks=False, onerror=on_error):
+                if cancel.is_set():
+                    self._finish(token, [], walk_errors, cancelled=True)
+                    return
+                dirnames.sort(key=str.casefold)
+                for filename in sorted(filenames, key=str.casefold):
+                    if os.path.splitext(filename)[1].lower() in IMAGE_EXTENSIONS:
+                        files.append(Path(dirpath) / filename)
+
+            self._update(token, state="scanning", total=len(files), processed=0,
+                         skipped_dirs=len(walk_errors))
+            if not files:
+                self._finish(token, [], [], walk_errors)
+                return
+
+            results = []
+            cancelled = False
+            counters = {"located": 0, "no_gps": 0, "invalid_gps": 0, "errors": 0}
+            with ThreadPoolExecutor(max_workers=SCAN_WORKERS, thread_name_prefix="exif") as pool:
+                futures = {pool.submit(inspect_image, path, root): path for path in files}
+                for future in as_completed(futures):
+                    if cancel.is_set():
+                        cancelled = True
+                        for f in futures:
+                            f.cancel()
+                        break
+                    try:
+                        record = future.result()
+                    except Exception as exc:  # defensive: inspect_image should not raise
+                        path = futures[future]
+                        record = {"status": "error", "detail": "%s: %s" % (type(exc).__name__, exc),
+                                  "name": path.name, "rel": path.relative_to(root).as_posix(),
+                                  "ext": path.suffix.lower(), "size": 0, "_abs": str(path)}
+                    results.append(record)
+                    key = "errors" if record.get("status") == "error" else record.get("status", "errors")
+                    counters[key] = counters.get(key, 0) + 1
+                    with self._lock:
+                        if self._token != token:
+                            return
+                        self._state["processed"] += 1
+                        for k, v in counters.items():
+                            self._state[k] = v
+            if cancelled or cancel.is_set():
+                self._finish(token, results, walk_errors, cancelled=True, total_found=len(files))
+                return
+            self._finish(token, results, walk_errors)
+        except Exception as exc:  # pragma: no cover
+            traceback.print_exc()
+            self._update(token, state="error", message="扫描时发生错误：%s" % exc,
+                         finished_at=time.time())
+
+    def _finish(self, token, results, walk_errors, cancelled=False, total_found=None):
+        located = sorted((r for r in results if r.get("status") == "located"),
+                         key=lambda r: (r["rel"].casefold(), r["rel"]))
+        others = sorted((r for r in results if r.get("status") != "located"),
+                        key=lambda r: (r["rel"].casefold(), r["rel"]))
+        items = []
+        abs_paths = []
+        for idx, record in enumerate(located):
+            public = {k: v for k, v in record.items() if not k.startswith("_")}
+            public["id"] = idx
+            public["index_label"] = "%03d" % (idx + 1)
+            items.append(public)
+            abs_paths.append(record["_abs"])
+        unlocated = []
+        for record in others:
+            public = {k: v for k, v in record.items() if not k.startswith("_")}
+            unlocated.append(public)
+        total = len(results) if total_found is None else total_found
+        counters = {"located": len(located), "no_gps": 0, "invalid_gps": 0, "errors": 0}
+        for record in others:
+            key = record.get("status", "errors")
+            counters[key if key in counters else "errors"] += 1
+        with self._lock:
+            if self._token != token:
+                return
+            self._items = items
+            self._abs_by_id = abs_paths
+            self._unlocated = unlocated
+            self._state.update({
+                "state": "cancelled" if cancelled else "done", "total": total, "processed": len(results),
+                "cancelled": cancelled,
+                **counters, "finished_at": time.time(),
+                "duration_ms": int((time.time() - self._state.get("started_at", time.time())) * 1000),
+                "skipped_dirs": len(walk_errors),
+            })
+
+    def cancel(self, token=None) -> dict:
+        """Request cooperative cancellation of the current scan."""
+        with self._lock:
+            if token is not None and token != self._token:
+                return {"ok": False, "state": "stale", "message": "这次扫描已不是当前任务"}
+            state = self._state["state"]
+            if state not in ("enumerating", "scanning") or self._cancel is None:
+                return {"ok": False, "state": state, "message": "当前没有正在进行的扫描"}
+            self._cancel.set()
+            self._state["cancel_requested"] = True
+            return {"ok": True, "token": self._token, "state": state}
+
+    # -- public status / results -------------------------------------------
+    def status(self, token=None) -> dict:
+        with self._lock:
+            if token is not None and self._token != token:
+                return {"token": token, "state": "superseded", "message": "这次扫描已被新的扫描取代"}
+            return dict(self._state)
+
+    def result(self, token=None) -> dict:
+        with self._lock:
+            if token is not None and self._token != token:
+                raise KeyError("扫描结果已过期，请重新扫描")
+            if self._state["state"] not in ("done", "cancelled"):
+                raise RuntimeError("扫描尚未完成")
+            return {
+                "token": self._token, "root": self._state.get("root"),
+                "items": list(self._items), "unlocated": list(self._unlocated),
+            }
+
+    def _item(self, token, item_id):
+        with self._lock:
+            if self._token != token or not (0 <= item_id < len(self._items)):
+                raise KeyError("找不到这张照片")
+            return dict(self._items[item_id])
+
+    # -- on-demand thumbnails / previews -----------------------------------
+    def image_bytes(self, token, item_id, kind):
+        item = self._item(token, item_id)
+        if kind not in ("thumb", "preview"):
+            raise KeyError("未知图片类型")
+        with self._lock:
+            path = self._abs_by_id[item_id]
+        stat = os.stat(path)
+        key = (path, stat.st_mtime_ns, stat.st_size, kind)
+        with self._lock:
+            data = self._image_cache.get(key)
+            if data is not None:
+                self._image_cache.move_to_end(key)
+                return data
+        # Collapse duplicate concurrent requests for the same image.
+        with self._inflight_lock:
+            event = self._inflight.get(key)
+            leader = event is None
+            if leader:
+                event = threading.Event()
+                self._inflight[key] = event
+        if not leader:
+            event.wait(timeout=30)
+            with self._lock:
+                cached = self._image_cache.get(key)
+                if cached is not None:
+                    return cached
+        try:
+            data = render_image(path, THUMB_MAX_SIDE if kind == "thumb" else PREVIEW_MAX_SIDE,
+                                84 if kind == "thumb" else 90)
+            with self._lock:
+                self._image_cache[key] = data
+                self._image_cache.move_to_end(key)
+                self._image_cache_bytes += len(data)
+                while self._image_cache_bytes > IMAGE_CACHE_BYTES and len(self._image_cache) > 1:
+                    _, evicted = self._image_cache.popitem(last=False)
+                    self._image_cache_bytes -= len(evicted)
+            return data
+        finally:
+            if leader:
+                with self._inflight_lock:
+                    self._inflight.pop(key, None)
+                event.set()
+
+    def original_path(self, token, item_id):
+        item = self._item(token, item_id)
+        with self._lock:
+            return self._abs_by_id[item_id], item["name"]
+
+    def export_csv(self, token=None) -> bytes:
+        with self._lock:
+            if token is not None and token != self._token:
+                raise KeyError("扫描结果已过期，请重新扫描")
+            if self._state["state"] not in ("done", "cancelled"):
+                raise RuntimeError("扫描尚未完成")
+            located = list(self._items)
+            others = list(self._unlocated)
+        buf = io.StringIO(newline="")
+        writer = csv.writer(buf)
+        writer.writerow(["name", "relative_path", "status", "latitude", "longitude",
+                         "altitude_m", "date_taken", "camera", "file_modified", "size_bytes", "detail"])
+        for r in located:
+            writer.writerow([r["name"], r["rel"], "located", "%.8f" % r["lat"], "%.8f" % r["lon"],
+                             "" if r.get("altitude") is None else r["altitude"],
+                             r.get("date_taken") or "", r.get("camera") or "",
+                             r.get("file_modified") or "", r.get("size") or "", ""])
+        for r in sorted(others, key=lambda x: (x.get("rel", "").casefold(), x.get("rel", ""))):
+            writer.writerow([r.get("name", ""), r.get("rel", ""), r.get("status", "error"), "", "", "", "",
+                             r.get("camera") or "", r.get("file_modified") or "", r.get("size") or "",
+                             r.get("detail") or ""])
+        return ("\ufeff" + buf.getvalue()).encode("utf-8")
+
+
+def render_image(path, max_side, quality):
+    """Create an EXIF-orientation-correct, browser-friendly JPEG."""
+    with Image.open(path) as img:
+        try:
+            img.draft("RGB", (max_side * 2, max_side * 2))
+        except Exception:
+            pass
+        try:
+            img.seek(0)
+        except Exception:
+            pass
+        img = ImageOps.exif_transpose(img)
+        if img.mode in ("RGBA", "LA", "PA") or (img.mode == "P" and "transparency" in img.info):
+            rgba = img.convert("RGBA")
+            background = Image.new("RGB", rgba.size, (246, 247, 249))
+            background.paste(rgba, mask=rgba.getchannel("A"))
+            img = background
+        elif img.mode not in ("RGB", "L"):
+            img = img.convert("RGB")
+        if img.mode == "L":
+            img = img.convert("RGB")
+        img.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+        out = io.BytesIO()
+        img.save(out, "JPEG", quality=quality, optimize=True, progressive=True)
+        return out.getvalue()
+
+
+# ---------------------------------------------------------------------------
+# HTTP server
+# ---------------------------------------------------------------------------
+
+MIME_OVERRIDES = {
+    ".html": "text/html; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".json": "application/json; charset=utf-8",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".jpe": "image/jpeg",
+    ".jfif": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".bmp": "image/bmp",
+    ".tif": "image/tiff",
+    ".tiff": "image/tiff",
+    ".heic": "image/heic",
+    ".heif": "image/heif",
+    ".avif": "image/avif",
+}
+
+
+class FolderPicker:
+    """Open the native folder chooser on this computer (one dialog at a time)."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+
+    def pick(self, initial=None):
+        if not self._lock.acquire(blocking=False):
+            raise BlockingIOError("已有一个文件夹选择窗口打开，请先完成或关闭它")
+        try:
+            helper = APP_DIR / "folder_dialog.py"
+            if not helper.is_file():
+                raise RuntimeError("缺少文件夹选择组件 folder_dialog.py，请保持文件完整")
+            command = [sys.executable, str(helper)]
+            if isinstance(initial, str) and initial.strip():
+                command += ["--initial", initial.strip()[:4096]]
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            try:
+                proc = subprocess.run(
+                    command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    text=True, encoding="utf-8", errors="replace",
+                    timeout=1800, creationflags=flags,
+                )
+            except subprocess.TimeoutExpired:
+                raise RuntimeError("文件夹选择窗口等待超时，请重试")
+            except OSError as exc:
+                raise RuntimeError("无法启动文件夹选择窗口：%s" % exc)
+            if proc.returncode != 0:
+                lines = [line.strip() for line in (proc.stderr or "").splitlines() if line.strip()]
+                reason = lines[-1] if lines else "退出代码 %s" % proc.returncode
+                raise RuntimeError("无法打开系统文件夹选择窗口：%s" % reason)
+            lines = [line.strip() for line in (proc.stdout or "").splitlines() if line.strip()]
+            if not lines:
+                return None  # user cancelled
+            path = os.path.normpath(os.path.abspath(lines[-1]))
+            if not os.path.isdir(path):
+                raise RuntimeError("所选文件夹已不存在或无法访问")
+            return path
+        finally:
+            self._lock.release()
+
+
+class GeocodeError(RuntimeError):
+    """Reverse geocoding is temporarily unavailable."""
+
+
+def reveal_in_file_manager(file_path):
+    """Open the photo's folder in Explorer and select the original file."""
+    path = os.path.normpath(os.path.abspath(str(file_path)))
+    if os.name == "nt":
+        subprocess.Popen(["explorer.exe", "/select,", path], close_fds=True)
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", "-R", path])
+    else:
+        subprocess.Popen(["xdg-open", os.path.dirname(path)])
+
+
+def _clean_text(value):
+    if value is None:
+        return ""
+    return re.sub(r"\s+", " ", str(value)).strip()
+
+
+def normalize_place(payload):
+    """Reduce BigDataCloud's response to 国 / 省 / 市 / 区 and a tidy label."""
+    cc = _clean_text(payload.get("countryCode")).upper()
+    country = _clean_text(payload.get("countryName"))
+    province = _clean_text(payload.get("principalSubdivision"))
+    city = _clean_text(payload.get("city"))
+    district = _clean_text(payload.get("locality"))
+
+    if cc == "CN" or country in ("中华人民共和国", "中国"):
+        country = "中国"
+    if cc == "HK":
+        country = "中国"
+        province = province or "香港特别行政区"
+        city = city or "香港"
+    elif cc == "MO":
+        country = "中国"
+        province = province or "澳门特别行政区"
+        city = city or "澳门"
+
+    if cc in ("HK", "MO"):
+        # 港澳没有“省/市”的常规层级，展示时跳过重复的城市名。
+        display_parts = [country, province, district]
+    else:
+        display_parts = []
+        for part in (country, province, city, district):
+            if part and part not in display_parts:
+                display_parts.append(part)
+    display_parts = [part for part in display_parts if part]
+    if not display_parts:
+        raise GeocodeError("没有解析到行政区信息")
+    return {
+        "country": country,
+        "province": province,
+        "city": city,
+        "district": district,
+        "display": " · ".join(display_parts),
+        "country_code": cc,
+        "provider": "BigDataCloud",
+    }
+
+
+class ReverseGeocoder:
+    """Offline-friendly cached reverse geocoder (BigDataCloud, no API key).
+
+    Results are cached in memory and on disk by ~11 m coordinate cells.
+    Only coordinates (never photos or EXIF) are sent to the service.
+    """
+
+    ENDPOINT = "https://api.bigdatacloud.net/data/reverse-geocode-client"
+    MIN_INTERVAL = 0.2
+
+    def __init__(self, cache_path=None):
+        self._cache_path = Path(cache_path) if cache_path else (APP_DIR / "cache" / "geocode-cache.json")
+        self._lock = threading.RLock()
+        self._inflight_lock = threading.Lock()
+        self._inflight = {}
+        self._gate = threading.Semaphore(2)
+        self._pace_lock = threading.Lock()
+        self._next_slot = 0.0
+        self._places = {}
+        self._load_cache()
+
+    def _load_cache(self):
+        try:
+            raw = json.loads(self._cache_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and isinstance(raw.get("places"), dict):
+                for key, value in raw["places"].items():
+                    if isinstance(value, dict) and value.get("display"):
+                        self._places[key] = value
+        except (OSError, ValueError):
+            pass
+
+    def _save_cache_locked(self):
+        try:
+            self._cache_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._cache_path.with_name(self._cache_path.name + ".tmp")
+            tmp.write_text(json.dumps({"version": 1, "places": self._places}, ensure_ascii=False, indent=1),
+                           encoding="utf-8")
+            os.replace(tmp, self._cache_path)
+        except OSError:
+            pass  # read-only installs still work with the in-memory cache
+
+    @staticmethod
+    def cache_key(lat, lon):
+        return "%.4f,%.4f" % (round(float(lat), 4), round(float(lon), 4))
+
+    def _pace(self):
+        with self._pace_lock:
+            now = time.monotonic()
+            slot = max(now, self._next_slot)
+            self._next_slot = slot + self.MIN_INTERVAL
+        delay = slot - time.monotonic()
+        if delay > 0:
+            time.sleep(delay)
+
+    def _download(self, lat, lon):
+        query = urlencode({
+            "latitude": "%.6f" % lat, "longitude": "%.6f" % lon,
+            "localityLanguage": "zh-Hans",
+        })
+        request = urllib.request.Request(
+            self.ENDPOINT + "?" + query,
+            headers={"User-Agent": "PhotoAtlasLocal/1.1 (local personal photo map)",
+                     "Accept": "application/json"},
+        )
+        last_error = None
+        for attempt in range(2):
+            with self._gate:
+                self._pace()
+                try:
+                    with urllib.request.urlopen(request, timeout=8) as response:
+                        payload = json.loads(response.read().decode("utf-8", "replace"))
+                    if not isinstance(payload, dict):
+                        raise GeocodeError("地区解析服务返回了无法识别的数据")
+                    return normalize_place(payload)
+                except urllib.error.HTTPError as exc:
+                    last_error = exc
+                    if exc.code not in (429, 500, 502, 503, 504):
+                        break
+                except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+                    last_error = exc
+                if attempt == 0:
+                    time.sleep(0.6)
+        raise GeocodeError("地区解析服务暂时不可用（%s）" % (type(last_error).__name__ if last_error else "unknown"))
+
+    def lookup(self, lat, lon):
+        key = self.cache_key(lat, lon)
+        with self._lock:
+            cached = self._places.get(key)
+            if cached:
+                return dict(cached)
+        with self._inflight_lock:
+            event = self._inflight.get(key)
+            leader = event is None
+            if leader:
+                event = threading.Event()
+                self._inflight[key] = event
+        if not leader:
+            event.wait(timeout=20)
+            with self._lock:
+                cached = self._places.get(key)
+            if cached:
+                return dict(cached)
+            raise GeocodeError("地区解析服务暂时不可用，请稍后重试")
+        try:
+            place = self._download(float(lat), float(lon))
+            place["fetched_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
+            with self._lock:
+                self._places[key] = place
+                self._save_cache_locked()
+            return dict(place)
+        finally:
+            with self._inflight_lock:
+                self._inflight.pop(key, None)
+            event.set()
+
+
+class PhotoMapServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = False
+
+    def __init__(self, address, manager):
+        self.manager = manager
+        self.folder_picker = FolderPicker()
+        self.geocoder = ReverseGeocoder()
+        super().__init__(address, Handler)
+
+    def handle_error(self, request, client_address):
+        error = sys.exc_info()[1]
+        if isinstance(error, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)):
+            return  # the browser closed a connection; not an application error
+        super().handle_error(request, client_address)
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "PhotoMap/1.0"
+    protocol_version = "HTTP/1.1"
+
+    @property
+    def manager(self) -> ScanManager:
+        return self.server.manager
+
+    def log_message(self, fmt, *args):  # keep console quiet and clean
+        pass
+
+    # -- low-level responses ------------------------------------------------
+    def _headers(self, status, content_type, length, extra=None):
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(length))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        if extra:
+            for key, value in extra.items():
+                self.send_header(key, value)
+        self.end_headers()
+
+    def _json(self, status, payload):
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self._headers(status, "application/json; charset=utf-8", len(body),
+                      {"Cache-Control": "no-store"})
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _error(self, status, message):
+        self._json(status, {"error": message})
+
+    def _file(self, path: Path, cache_control="no-cache"):
+        try:
+            data = path.read_bytes()
+        except OSError:
+            self._error(HTTPStatus.NOT_FOUND, "找不到文件")
+            return
+        ctype = MIME_OVERRIDES.get(path.suffix.lower()) or mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+        self._headers(HTTPStatus.OK, ctype, len(data), {"Cache-Control": cache_control})
+        if self.command != "HEAD":
+            self.wfile.write(data)
+
+    # -- routing ------------------------------------------------------------
+    def do_HEAD(self):
+        self.do_GET()
+
+    def do_GET(self):
+        try:
+            parsed = urlparse(self.path)
+            path = unquote(parsed.path)
+            if path in ("/", "/index.html"):
+                self._file(STATIC_DIR / "index.html")
+                return
+            if path.startswith("/static/"):
+                rel = path[len("/static/"):]
+                target = (STATIC_DIR / rel).resolve()
+                try:
+                    target.relative_to(STATIC_DIR)
+                except ValueError:
+                    self._error(HTTPStatus.FORBIDDEN, "禁止访问")
+                    return
+                if not target.is_file():
+                    self._error(HTTPStatus.NOT_FOUND, "找不到文件")
+                    return
+                self._file(target)
+                return
+            if path == "/api/status":
+                self._json(HTTPStatus.OK, self.manager.status())
+                return
+            if path == "/api/result":
+                try:
+                    payload = self.manager.result(None)
+                except RuntimeError as exc:
+                    self._error(HTTPStatus.CONFLICT, str(exc))
+                else:
+                    self._json(HTTPStatus.OK, payload)
+                return
+            if path == "/api/export.csv":
+                try:
+                    data = self.manager.export_csv(None)
+                except RuntimeError as exc:
+                    self._error(HTTPStatus.CONFLICT, str(exc))
+                else:
+                    self._headers(HTTPStatus.OK, "text/csv; charset=utf-8", len(data), {
+                        "Content-Disposition": "attachment; filename=\"photo-map-points.csv\"",
+                        "Cache-Control": "no-store",
+                    })
+                    if self.command != "HEAD":
+                        self.wfile.write(data)
+                return
+            m = re.match(r"^/api/location/(\d+)/(\d+)$", path)
+            if m:
+                token, item_id = int(m.group(1)), int(m.group(2))
+                try:
+                    item = self.manager._item(token, item_id)
+                    place = self.server.geocoder.lookup(item["lat"], item["lon"])
+                except KeyError as exc:
+                    self._error(HTTPStatus.NOT_FOUND, str(exc.args[0]) if exc.args else "找不到照片")
+                except GeocodeError as exc:
+                    self._error(HTTPStatus.SERVICE_UNAVAILABLE, str(exc))
+                else:
+                    payload = {"ok": True, "id": item_id}
+                    payload.update(place)
+                    self._json(HTTPStatus.OK, payload)
+                return
+            m = re.match(r"^/api/image/(\d+)/(\d+)/(thumb|preview|original)$", path)
+            if m:
+                token, item_id, kind = int(m.group(1)), int(m.group(2)), m.group(3)
+                try:
+                    if kind == "original":
+                        original, filename = self.manager.original_path(token, item_id)
+                        self._stream_original(Path(original), filename)
+                    else:
+                        data = self.manager.image_bytes(token, item_id, kind)
+                        self._headers(HTTPStatus.OK, "image/jpeg", len(data), {
+                            "Cache-Control": "private, max-age=3600",
+                        })
+                        if self.command != "HEAD":
+                            self.wfile.write(data)
+                except KeyError as exc:
+                    self._error(HTTPStatus.NOT_FOUND, str(exc.args[0]) if exc.args else "找不到图片")
+                except (OSError, ValueError) as exc:
+                    self._error(HTTPStatus.UNPROCESSABLE_ENTITY, "无法生成图片预览：%s" % exc)
+                return
+            self._error(HTTPStatus.NOT_FOUND, "页面不存在")
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
+        except Exception as exc:  # pragma: no cover
+            traceback.print_exc()
+            try:
+                self._error(HTTPStatus.INTERNAL_SERVER_ERROR, "服务器内部错误：%s" % exc)
+            except Exception:
+                pass
+
+    def _stream_original(self, path: Path, filename: str):
+        try:
+            f = open(path, "rb")
+        except OSError as exc:
+            self._error(HTTPStatus.NOT_FOUND, "无法打开原文件：%s" % exc)
+            return
+        with f:
+            size = os.fstat(f.fileno()).st_size
+            ctype = MIME_OVERRIDES.get(path.suffix.lower()) or "application/octet-stream"
+            self._headers(HTTPStatus.OK, ctype, size, {
+                "Cache-Control": "no-store",
+                "Content-Disposition": "inline; filename*=UTF-8''" + quote(filename),
+            })
+            if self.command == "HEAD":
+                return
+            while True:
+                chunk = f.read(1024 * 256)
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+
+    def do_POST(self):
+        try:
+            path = urlparse(self.path).path
+            if path not in ("/api/scan", "/api/pick-folder", "/api/cancel", "/api/reveal"):
+                self._error(HTTPStatus.NOT_FOUND, "接口不存在")
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                length = 0
+            if length <= 0 or length > 65536:
+                self._error(HTTPStatus.BAD_REQUEST, "请求格式无效")
+                return
+            try:
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                self._error(HTTPStatus.BAD_REQUEST, "请求格式无效")
+                return
+            if not isinstance(payload, dict):
+                self._error(HTTPStatus.BAD_REQUEST, "请求格式无效")
+                return
+            if path == "/api/cancel":
+                token = payload.get("token")
+                if token is not None and (isinstance(token, bool) or not isinstance(token, int)):
+                    self._error(HTTPStatus.BAD_REQUEST, "请求格式无效")
+                    return
+                self._json(HTTPStatus.OK, self.manager.cancel(token))
+                return
+            if path == "/api/reveal":
+                token, item_id = payload.get("token"), payload.get("id")
+                if any(isinstance(v, bool) or not isinstance(v, int) for v in (token, item_id)):
+                    self._error(HTTPStatus.BAD_REQUEST, "请求格式无效")
+                    return
+                try:
+                    original, _name = self.manager.original_path(token, item_id)
+                    os.stat(original)
+                except (KeyError, OSError):
+                    self._error(HTTPStatus.NOT_FOUND, "这张照片已不在当前扫描结果中，请重新扫描")
+                    return
+                try:
+                    reveal_in_file_manager(original)
+                except Exception as exc:
+                    self._error(HTTPStatus.INTERNAL_SERVER_ERROR, "无法打开文件资源管理器：%s" % exc)
+                else:
+                    self._json(HTTPStatus.OK, {"ok": True, "folder": os.path.dirname(original)})
+                return
+            if path == "/api/pick-folder":
+                initial = payload.get("initial")
+                try:
+                    selected = self.server.folder_picker.pick(initial)
+                except BlockingIOError as exc:
+                    self._error(HTTPStatus.CONFLICT, str(exc))
+                except RuntimeError as exc:
+                    self._error(HTTPStatus.INTERNAL_SERVER_ERROR, str(exc))
+                else:
+                    if selected:
+                        self._json(HTTPStatus.OK, {"path": selected})
+                    else:
+                        self._json(HTTPStatus.OK, {"cancelled": True})
+                return
+            folder = payload.get("folder")
+            try:
+                status = self.manager.start(folder)
+            except ValueError as exc:
+                self._error(HTTPStatus.BAD_REQUEST, str(exc))
+                return
+            self._json(HTTPStatus.OK, status)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
+        except Exception as exc:  # pragma: no cover
+            traceback.print_exc()
+            try:
+                self._error(HTTPStatus.INTERNAL_SERVER_ERROR, "服务器内部错误：%s" % exc)
+            except Exception:
+                pass
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+def main(argv=None):
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+    parser = argparse.ArgumentParser(description="照片地图：把带 EXIF GPS 的照片标注到本地网页地图")
+    parser.add_argument("folder", nargs="?", help="照片文件夹路径（可省略，在网页中输入）")
+    parser.add_argument("--folder", "-f", dest="folder_opt", help="照片文件夹路径")
+    parser.add_argument("--port", "-p", type=int, default=8765, help="本地端口，默认 8765")
+    parser.add_argument("--no-browser", action="store_true", help="启动后不自动打开浏览器")
+    parser.add_argument("--ask-folder", action="store_true", help="启动时在终端询问照片文件夹路径（供启动脚本使用）")
+    args = parser.parse_args(argv)
+    folder = args.folder_opt or args.folder or os.environ.get("PHOTO_MAP_FOLDER") or None
+    if args.ask_folder and not folder:
+        try:
+            print()
+            print("  照片地图 · Photo Atlas")
+            print("  " + "─" * 48)
+            print("  请粘贴照片文件夹的完整路径，或直接把文件夹拖到本窗口，然后按回车。")
+            print("  留空直接按回车：打开网页后再输入路径。")
+            print()
+            folder = input("  文件夹路径: ").strip() or None
+        except (EOFError, KeyboardInterrupt):
+            folder = None
+            print()
+
+    if not (STATIC_DIR / "index.html").is_file():
+        print("错误：缺少 static/index.html，文件不完整。", file=sys.stderr)
+        return 2
+    if not HEIC_SUPPORT:
+        print("提示：未加载 HEIC 解码组件，HEIC/HEIF 照片会显示为无法读取。", file=sys.stderr)
+
+    manager = ScanManager()
+    if folder:
+        try:
+            manager.start(folder)
+        except ValueError as exc:
+            print("错误：%s" % exc, file=sys.stderr)
+            return 2
+
+    port_start = max(1, args.port)
+    httpd = None
+    for port in range(port_start, port_start + 30):
+        try:
+            httpd = PhotoMapServer(("127.0.0.1", port), manager)
+            break
+        except OSError:
+            continue
+    if httpd is None:
+        print("错误：找不到可用端口（%d-%d）。" % (port_start, port_start + 29), file=sys.stderr)
+        return 2
+    url = "http://127.0.0.1:%d/" % httpd.server_address[1]
+    print("=" * 56)
+    print("  %s 已启动" % APP_NAME)
+    print("  浏览器访问：%s" % url)
+    print("  仅在本机运行，不会上传照片。按 Ctrl+C 结束。")
+    print("=" * 56, flush=True)
+    if not (args.no_browser or os.environ.get("PHOTO_MAP_NO_BROWSER")):
+        threading.Timer(0.5, lambda: webbrowser.open(url)).start()
+    try:
+        httpd.serve_forever(poll_interval=0.3)
+    except KeyboardInterrupt:
+        print("\n已停止。")
+    finally:
+        httpd.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
