@@ -1,154 +1,157 @@
-# 照片地图 · Photo Atlas
+**English** | [简体中文](README.zh-CN.md)
 
-**在本机浏览器里，把带 GPS 的旅行照片铺到地图上。**
+# Photo Atlas
 
-照片地图是一个在本机运行的相册可视化工具：选择任意文件夹，它会递归查找照片、读取 EXIF 中的拍摄时间、相机、海拔与 GPS 经纬度，把带位置的照片标注到可缩放、可切换底图的交互地图上。原图只在本机读取，不上传、不修改、不移动。
+**Pin your GPS-tagged travel photos on an interactive map — right from your own computer.**
 
-![照片地图主界面：聚合地图、距离排序、行政区划与历史缓存命中](docs/preview.png)
+Photo Atlas is a local photo-visualization tool: choose any folder and it recursively finds images, reads EXIF capture time, camera, altitude and GPS coordinates, and plots located photos on a zoomable map with switchable basemaps. Your originals are only read on this machine — they are never uploaded, modified, or moved.
 
-> 本文所有截图均由仓库内置的 **合成演示照片** 生成，不包含任何真实相册或个人数据。
+![Photo Atlas overview: clustered map, distance sorting, administrative regions, and history cache hits](docs/preview.png)
 
-## 功能亮点
+> Every screenshot in this README was generated from the **synthetic demo photos** bundled with the repository. No real albums or personal data are shown.
 
-| 功能 | 说明 |
+## Highlights
+
+| Feature | What it does |
 |---|---|
-| 本机选文件夹 | 调用 Windows 原生文件夹选择窗口；也可以直接粘贴路径或把文件夹拖到启动脚本上 |
-| 递归扫描 | 支持 JPG / PNG / WebP / HEIC / HEIF / TIFF 等格式，扫描所有子文件夹；HEIC 解码组件已随仓库提供 |
-| EXIF 与 GPS | 度分秒转十进制度，支持南纬 / 西经、海拔方向、拍摄时间、相机型号；损坏文件与无 GPS 照片单独统计 |
-| 可中断扫描 | 扫描中可随时点「停止扫描」，保留已读取的部分结果并明确标记；重新扫描即可完整继续 |
-| 交互地图 | Leaflet 地图、自动聚合、标准地图 / 卫星影像切换；瓦片经本机代理按需缓存，重复浏览更快 |
-| 聚合联动清单 | 点击数字聚合圆圈，左侧只显示该聚合内的照片，也可随时清除筛选；地图上其他标记仍保留 |
-| 按地图中心排序 | 清单按照片到当前地图中心的球面距离由近到远实时排序，卡片显示实际距离；拖动、缩放地图后自动更新 |
-| 国 / 省 / 市 / 区 | 卡片、弹窗、大图页显示所在行政区划；按可见照片懒加载，结果缓存在本机 |
-| 照片详情与大图 | 弹窗查看缩略图、拍摄时间、度分秒与十进制度坐标、海拔、所在地区；支持上一张 / 下一张、键盘与触控大按钮 |
-| 原图与文件夹 | 浏览器内打开原图；或调用文件资源管理器打开所在文件夹并选中原图，不移动、不改写文件 |
-| 搜索、明细与 CSV | 按文件名、相对路径、日期、相机型号实时筛选；未定位原因可分类查看；带 BOM 的 CSV 可直接用 Excel 打开或导入 GIS |
-| 本地历史缓存 | 未修改照片的 EXIF 摘要与渲染缩略图 / 预览会保存到本机缓存，重扫和再次浏览显著加快 |
+| Native folder picker | Opens the standard Windows folder-selection dialog. You can also paste a path or drag a folder onto the launcher |
+| Recursive scanning | Finds images in subfolders: JPG, PNG, WebP, HEIC, HEIF, TIFF and more. The HEIC decoder is bundled |
+| EXIF & GPS | Converts degrees/minutes/seconds to decimal degrees and handles south/west hemispheres, altitude below sea level, capture time, and camera make/model. Corrupt files and photos without GPS are counted separately |
+| Interruptible scans | Click **Stop scanning** at any time. Photos already inspected are kept as clearly marked partial results; scan again later for a complete run |
+| Interactive map | Leaflet map with automatic clustering and standard/satellite basemaps. Tiles are fetched through a local caching proxy, so revisits are faster |
+| Cluster-linked photo list | Click a numbered cluster to narrow the sidebar to its photos, then clear the filter whenever you like. Other map markers stay visible |
+| Sort by map center | The sidebar orders photos by great-circle distance to the current map center, nearest first, and shows each distance. Reordering updates live while you drag or zoom |
+| Country / province / city / district | Located photos show their administrative region on cards, popups, and the lightbox. Regions load lazily and are cached locally |
+| Photo details & lightbox | Popups show a thumbnail, capture time, DMS and decimal coordinates, altitude, and region. The lightbox supports previous/next navigation, keyboard controls, and large touch-friendly buttons |
+| Originals & Explorer | Open the original in your browser, or ask File Explorer to reveal the folder and select the original file. Files are never moved or rewritten |
+| Search, report & CSV | Filter by filename, relative path, date, or camera model in real time. Review unlocated photos by reason. Export UTF-8 CSV with BOM for Excel or GIS tools |
+| Local history cache | EXIF summaries and rendered thumbnails/previews for unchanged photos are cached on this machine, making rescans and revisits much faster |
 
-完整操作、边界与隐私说明见 [使用说明.md](使用说明.md)。
+For the complete operating guide, limitations, and detailed privacy notes, see [使用说明.md](使用说明.md) (in Chinese).
 
-## 界面预览
+## Screenshots
 
-### 照片详情：拍摄信息、行政区划与快捷操作
+### Photo details: capture info, region, and quick actions
 
-点击侧栏卡片或地图图钉，地图自动定位并展开聚合。弹窗会完整显示缩略图、相对路径、拍摄时间、坐标、海拔和所在地区，并可直接打开原图或所在文件夹。
+Click a sidebar card or map pin to locate the photo and expand its cluster. The popup shows the complete thumbnail, relative path, capture time, coordinates, altitude, and administrative region, with direct buttons to reveal the folder or open the original.
 
-![照片弹窗：上海外滩、坐标、海拔、所在地区与操作按钮](docs/preview-popup.png)
+![Photo popup for the Shanghai Bund: coordinates, altitude, region, and action buttons](docs/preview-popup.png)
 
-### 沉浸式大图查看
+### Immersive lightbox
 
-大图页保留所在地区、拍摄信息与操作按钮，支持前后切换、`←` / `→`、`Esc` 与触控友好的大按钮。HEIC 等格式也会在服务端转换成浏览器可预览的 JPEG。
+The lightbox keeps the region, capture details, and actions visible. Browse with previous/next buttons, `←` / `→`, `Esc`, or large touch-friendly controls. Formats such as HEIC are converted server-side to browser-friendly JPEG.
 
-![大图查看：外滩合成海报、照片信息、行政区划与资源管理器入口](docs/preview-lightbox.png)
+![Lightbox showing the Bund demo poster, photo metadata, region, and Explorer action](docs/preview-lightbox.png)
 
-### 点击聚合，左侧只看这一组
+### Click a cluster to focus the list
 
-地图上的数字表示该区域聚合了多少张照片。点击后左侧清单只保留这组照片，顶部出现橙色筛选提示与「清除筛选」，其余地图标记不会被隐藏。
+Numbers on the map show how many photos a cluster contains. Click one to keep only those photos in the sidebar. An orange filter chip with a **Clear filter** action appears, while every other map marker remains visible.
 
-![点击数量为 4 的聚合后，左侧仅显示成都、大理、西安、拉萨四张照片](docs/preview-cluster.png)
+![After clicking the cluster numbered 4, the sidebar lists only Chengdu, Dali, Xi'an, and Lhasa](docs/preview-cluster.png)
 
-### 扫描可中断，部分结果不丢失
+### Interrupt a scan without losing partial results
 
-扫描过程中点击「停止扫描」，已经读取的照片会立即保留在统计、清单和地图中，未处理的图片不会计入结果。下面是处理到 `6 / 26` 张时手动中断的演示状态。
+Click **Stop scanning** while a scan is running. Photos already read stay in the stats, list, and map immediately; unprocessed images are not counted. The screenshot below shows a manual stop at `6 / 26` images.
 
-![扫描已中断：提示已处理 6 / 26 张，并显示已读取的 6 张部分结果](docs/preview-interrupted.png)
+![Interrupted scan state: 6 of 26 processed, with the six partial results still shown](docs/preview-interrupted.png)
 
-## 快速开始
+## Quick start
 
-### 环境要求
+### Requirements
 
 - Windows 10 / 11 x64
-- Python 3.12，已安装 **Pillow**；使用系统文件夹选择窗口需要 Python 自带的 Tkinter
-- 随仓库附带的 `vendor/` 提供 `pillow-heif 1.9.0` 及 HEIF 解码 DLL，无需另装 HEIC 依赖
-- 后端与测试只使用 Python 标准库；前端静态资源与 Leaflet 已本地打包，不依赖 CDN
+- Python 3.12 with **Pillow** installed. The native folder picker also needs Python's bundled Tkinter
+- The bundled `vendor/` directory provides `pillow-heif 1.9.0` and its HEIF decoder DLL; no separate HEIC install is needed
+- The backend and tests use only the Python standard library. Frontend assets and Leaflet are bundled locally, with no CDN dependency
 
-### 启动
+### Launch
 
-最方便的方式是双击 [启动照片地图.bat](启动照片地图.bat)，按提示粘贴或拖入照片文件夹，也可直接在网页里选择。
+The easiest way is to double-click [启动照片地图.bat](启动照片地图.bat), paste or drag in a photo folder when prompted, or choose one directly in the web page.
 
-命令行启动：
+From PowerShell:
 
 ```powershell
 git clone https://github.com/MrmoLabs/photo-atlas.git
 cd photo-atlas
 
-# 指定照片文件夹，自动打开浏览器
-python photo_map.py --folder "D:\Photos\旅行"
+# Scan a photo folder and open the browser automatically
+python photo_map.py --folder "D:\Photos\Travel"
 
-# 不自动打开浏览器，并指定端口
-python photo_map.py --folder "D:\Photos\旅行" --port 8765 --no-browser
+# Do not open a browser automatically; choose a port
+python photo_map.py --folder "D:\Photos\Travel" --port 8765 --no-browser
 ```
 
-常用参数：
+Useful options:
 
-| 参数 | 作用 |
+| Option | Purpose |
 |---|---|
-| `--folder` / `-f` | 启动时扫描的照片文件夹 |
-| `--port` / `-p` | 首选端口，默认 `8765`；被占用时自动尝试后续端口 |
-| `--no-browser` | 不自动打开浏览器 |
-| `--tile-cache-mb` | 底图瓦片磁盘缓存上限，默认 `1024 MB`；`0` 关闭落盘 |
-| `--render-cache-mb` | 缩略图 / 大图渲染结果的磁盘缓存上限，默认 `512 MB`；`0` 关闭落盘 |
+| `--folder` / `-f` | Photo folder to scan at startup |
+| `--port` / `-p` | Preferred port, default `8765`. If busy, the next available ports are tried automatically |
+| `--no-browser` | Do not open a browser automatically |
+| `--tile-cache-mb` | Disk-cache limit for basemap tiles, default `1024 MB`; `0` disables disk caching |
+| `--render-cache-mb` | Disk-cache limit for rendered thumbnails/previews, default `512 MB`; `0` disables disk caching |
 
-服务只监听 `127.0.0.1`，不对局域网或外网开放。
+The server listens only on `127.0.0.1` and is not exposed to your LAN or the internet.
 
-### 立刻体验内置演示
+### Try the built-in demo
 
-仓库里的 `demo_photos/` 是用 Pillow 现场绘制的旅行海报风格合成照片，共 26 张：18 张带有效 GPS、4 张无 GPS、2 张 GPS 无效、2 张损坏或空文件。
+`demo_photos/` contains 26 travel-poster-style images drawn locally with Pillow: 18 with valid GPS, 4 without GPS, 2 with invalid GPS, and 2 corrupt or empty files.
 
 ```powershell
 python photo_map.py --folder demo_photos
 ```
 
-需要重建演示照片时可运行 `python tests/make_demo_photos.py`，全部在本机生成，不下载任何图片。
+To regenerate the synthetic photos, run `python tests/make_demo_photos.py`. Everything is generated locally; no images are downloaded.
 
-## 本地缓存与性能
+## Local caches and performance
 
-照片地图不会把原图或其副本上传到网络，但会在本机 `cache/` 下保存几类可随时删除的派生缓存，用来减少重复等待：
+Photo Atlas never uploads originals or copies of them to the network. It does keep several kinds of derived cache under the local `cache/` directory to avoid repeated work; all can be deleted at any time:
 
-| 缓存 | 位置 | 默认上限 / 失效方式 |
+| Cache | Location | Default limit / invalidation |
 |---|---|---|
-| EXIF 历史摘要 | `cache/photo-history.sqlite3` | 最多 200000 条；按绝对路径、字节大小、`mtime_ns` 校验，文件变化自动重新读取；无法读取的文件不缓存 |
-| 缩略图 / 大图渲染结果 | `cache/renders/` | 默认 512 MB LRU；缓存键包含路径、大小、`mtime_ns`、类型与渲染版本，文件名为哈希值 |
-| 底图瓦片 | `cache/tiles/` | 默认 1024 MB LRU；仅代理白名单内的两种底图，支持 HTTP 缓存头与 ETag |
-| 行政区划结果 | `cache/geocode-cache.json` | 仅包含坐标网格与地名；可随时删除并按需重新获取 |
+| EXIF history summaries | `cache/photo-history.sqlite3` | Up to 200,000 entries. Validated against absolute path, byte size, and `mtime_ns`; a changed file is read again. Unreadable files are not cached |
+| Rendered thumbnails / previews | `cache/renders/` | 512 MB LRU by default. The key includes path, size, `mtime_ns`, render kind, and render version; filenames are hashes |
+| Basemap tiles | `cache/tiles/` | 1024 MB LRU by default. Only two whitelisted basemaps are proxied, with HTTP cache headers and ETag support |
+| Administrative regions | `cache/geocode-cache.json` | Contains only coordinate cells and place names. Safe to remove; fetched again on demand |
 
-实测在数千张照片的本地库上，建立历史缓存后重扫从十余秒降到约 0.6 秒；再次打开同区域时瓦片全部命中本地磁盘缓存，渲染过的缩略图在重启服务后也可直接复用。具体基准与环境见 [使用说明.md](使用说明.md)。
+On a local library with thousands of photos, building the history cache reduced a rescan from well over ten seconds to about 0.6 seconds. Reopening the same map area serves every tile from the local disk cache, and rendered thumbnails remain reusable after a server restart. See [使用说明.md](使用说明.md) for detailed benchmarks and environment notes (in Chinese).
 
-## 隐私与数据边界
+## Privacy and data boundaries
 
-- **原图不上传**：照片只在本机被读取，不写回 EXIF、不复制、不移动。
-- **行政区划需要联网**：为显示国 / 省 / 市 / 区，会把可见照片的经纬度（不含照片文件、文件名或 EXIF 其他内容）发送给 BigDataCloud 逆地理编码；其余时间可直接复用本机缓存。
-- **底图需要联网**：首次访问新区域的底图瓦片由本机后端向 OpenStreetMap / Esri 请求，之后优先读取本地瓦片缓存；已缓存内容可离线显示。
-- **缓存属于敏感派生数据**：历史 SQLite 明文保存路径、时间、相机与坐标，渲染目录包含由原图生成的缩略图。它们只保存在本机 `cache/`，**不会进入 Git，也不会被推送到 GitHub**；关闭服务后可删除整个 `cache/` 目录重建。
-- 本 GitHub 仓库仅包含源码、测试、文档、第三方依赖与脚本生成的合成演示照片。
+- **Originals are never uploaded.** Photos are only read on this machine; EXIF is not written back, and files are never copied or moved.
+- **Administrative regions require a network request.** To display country / province / city / district, the coordinates of visible photos (not the photo file, filename, or other EXIF fields) are sent to BigDataCloud reverse geocoding. Subsequent lookups can be served from the local cache.
+- **Basemaps require a network request.** On first visit to a new area, the local backend requests tiles from OpenStreetMap / Esri. Cached tiles are preferred afterward and remain available offline.
+- **Caches are sensitive derived data.** The history SQLite database stores paths, times, camera details, and coordinates in plain text; the render directory holds thumbnails generated from originals. They stay in the local `cache/` directory and are **never committed to Git or pushed to GitHub**. Stop the server and delete the whole `cache/` directory to rebuild from scratch.
+- This GitHub repository contains only source code, tests, documentation, third-party dependencies, and synthetic demo photos generated by script.
 
-## 测试
+## Tests
 
 ```powershell
 python -m unittest discover -s tests -p "test_*.py" -v
 ```
 
-当前 13 项单元测试覆盖底图瓦片的写盘、LRU、持久化与并发合并，以及照片历史摘要命中 / 失效、错误重试、损坏数据库恢复、缩略图磁盘缓存与跨实例复用。测试不访问真实相册，也不依赖外网。
+The 13 current unit tests cover basemap tile writes, LRU eviction, persistence and request coalescing, as well as photo-history cache hits/invalidation, retries for unreadable files, corrupt-database recovery, rendered-image disk caching, and reuse across instances. Tests do not read a real photo library or require internet access.
 
-## 项目结构
+## Project layout
 
 ```text
 photo-map/
-├─ photo_map.py             后端：扫描、EXIF、本地 HTTP 服务、瓦片与历史缓存、CSV
-├─ folder_dialog.py          Windows 原生文件夹选择辅助程序
-├─ 启动照片地图.bat         双击启动器
-├─ static/                  原生 HTML / CSS / JS 与本地 Leaflet 资源
-├─ vendor/                  pillow-heif 与 HEIF 解码 DLL
-├─ demo_photos/             合成演示照片（非真实相册）
-├─ docs/                    README 与说明文档截图
-├─ tests/                   演示生成脚本与单元测试
-├─ cache/                   仅本机运行时生成，已被 Git 忽略，不存在于仓库
-├─ 使用说明.md              完整功能、隐私、限制与验证记录
-└─ README.md
+├─ photo_map.py             Backend: scanning, EXIF, local HTTP server, tile/history caches, CSV
+├─ folder_dialog.py         Windows native folder-picker helper
+├─ 启动照片地图.bat         Double-click launcher
+├─ static/                  Vanilla HTML / CSS / JS and bundled Leaflet assets
+├─ vendor/                  pillow-heif and HEIF decoder DLLs
+├─ demo_photos/             Synthetic demo photos (not a real album)
+├─ docs/                    README and guide screenshots
+├─ tests/                   Demo generator and unit tests
+├─ cache/                   Created only at runtime; Git-ignored and absent from the repo
+├─ 使用说明.md              Full Chinese guide: features, privacy, limits, and validation notes
+├─ README.md                English README (default on GitHub)
+└─ README.zh-CN.md          Chinese README
 ```
 
-## 第三方组件
+## Third-party components
 
-- [Leaflet 1.9.4](https://leafletjs.com/)（BSD-2-Clause）与 [Leaflet.markercluster 1.5.3](https://github.com/Leaflet/Leaflet.markercluster)（MIT），许可文件位于 `static/vendor/leaflet/`
-- [pillow-heif 1.9.0](https://github.com/bigcat88/pillow_heif)（BSD-3-Clause）及随附解码组件，许可见 `vendor/pillow_heif-1.9.0.dist-info/licenses/`
-- 底图数据与影像由 OpenStreetMap contributors、Esri 及其数据提供方提供；页面内保留对应署名，使用时请遵守各自服务条款
+- [Leaflet 1.9.4](https://leafletjs.com/) (BSD-2-Clause) and [Leaflet.markercluster 1.5.3](https://github.com/Leaflet/Leaflet.markercluster) (MIT). License files are in `static/vendor/leaflet/`.
+- [pillow-heif 1.9.0](https://github.com/bigcat88/pillow_heif) (BSD-3-Clause) and its bundled decoding components. See `vendor/pillow_heif-1.9.0.dist-info/licenses/`.
+- Basemap data and imagery are provided by OpenStreetMap contributors, Esri, and their data providers. Attribution remains visible on the map; follow each provider's terms of service when using the app.
