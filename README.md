@@ -120,7 +120,7 @@ python photo_map.py --folder demo_photos
 - **行政区划需要联网**：为显示国 / 省 / 市 / 区，会把可见照片的经纬度（不含照片文件、文件名或 EXIF 其他内容）发送给 BigDataCloud 逆地理编码；其余时间可直接复用本机缓存。
 - **底图需要联网**：首次访问新区域的底图瓦片由本机后端向 OpenStreetMap / Esri 请求，之后优先读取本地瓦片缓存；已缓存内容可离线显示。
 - **缓存属于敏感派生数据**：历史 SQLite 明文保存路径、时间、相机与坐标，渲染目录包含由原图生成的缩略图。它们只保存在本机 `cache/`，**不会进入 Git，也不会被推送到 GitHub**；关闭服务后可删除整个 `cache/` 目录重建。
-- 本 GitHub 仓库为私有仓库，仅包含源码、测试、文档、第三方依赖与脚本生成的合成演示照片。
+- 本 GitHub 仓库仅包含源码、测试、文档、第三方依赖与脚本生成的合成演示照片。
 
 ## 测试
 
@@ -152,4 +152,3 @@ photo-map/
 - [Leaflet 1.9.4](https://leafletjs.com/)（BSD-2-Clause）与 [Leaflet.markercluster 1.5.3](https://github.com/Leaflet/Leaflet.markercluster)（MIT），许可文件位于 `static/vendor/leaflet/`
 - [pillow-heif 1.9.0](https://github.com/bigcat88/pillow_heif)（BSD-3-Clause）及随附解码组件，许可见 `vendor/pillow_heif-1.9.0.dist-info/licenses/`
 - 底图数据与影像由 OpenStreetMap contributors、Esri 及其数据提供方提供；页面内保留对应署名，使用时请遵守各自服务条款
-
