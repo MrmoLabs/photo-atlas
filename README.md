@@ -21,7 +21,7 @@ Photo Atlas is a local photo-visualization tool: choose any folder and it recurs
 | Interactive map | Leaflet map with automatic clustering and standard/satellite basemaps. Tiles are fetched through a local caching proxy, so revisits are faster |
 | Cluster-linked photo list | Click a numbered cluster to narrow the sidebar to its photos, then clear the filter whenever you like. Other map markers stay visible |
 | Sort by map center | The sidebar orders photos by great-circle distance to the current map center, nearest first, and shows each distance. Reordering updates live while you drag or zoom |
-| Country / province / city / district | Located photos show their administrative region on cards, popups, and the lightbox. Regions load lazily and are cached locally |
+| Country / province / city / district | Located photos show their resolved place and administrative region on cards, popups, and the lightbox. Successful results are persisted by coordinate cell and reused offline |
 | Photo details & lightbox | Popups show a thumbnail, capture time, DMS and decimal coordinates, altitude, and region. The lightbox supports previous/next navigation, keyboard controls, and large touch-friendly buttons |
 | Originals & Explorer | Open the original in your browser, or ask File Explorer to reveal the folder and select the original file. Files are never moved or rewritten |
 | Search, report & CSV | Filter by filename, relative path, date, or camera model in real time. Review unlocated photos by reason. Export UTF-8 CSV with BOM for Excel or GIS tools |
@@ -89,7 +89,7 @@ Useful options:
 | `--port` / `-p` | Preferred port, default `8765`. If busy, the next available ports are tried automatically |
 | `--no-browser` | Do not open a browser automatically |
 | `--tile-cache-mb` | Disk-cache limit for basemap tiles, default `1024 MB`; `0` disables disk caching |
-| `--render-cache-mb` | Disk-cache limit for rendered thumbnails/previews, default `512 MB`; `0` disables disk caching |
+| `--render-cache-mb` | Disk-cache limit for rendered thumbnails/previews, default `2048 MB` (2 GB); `0` disables disk caching |
 
 The server listens only on `127.0.0.1` and is not exposed to your LAN or the internet.
 
@@ -110,16 +110,16 @@ Photo Atlas never uploads originals or copies of them to the network. It does ke
 | Cache | Location | Default limit / invalidation |
 |---|---|---|
 | EXIF history summaries | `cache/photo-history.sqlite3` | Up to 200,000 entries. Validated against absolute path, byte size, and `mtime_ns`; a changed file is read again. Unreadable files are not cached |
-| Rendered thumbnails / previews | `cache/renders/` | 512 MB LRU by default. The key includes path, size, `mtime_ns`, render kind, and render version; filenames are hashes |
+| Rendered thumbnails / previews | `cache/renders/` | **2 GB (2048 MB) LRU by default.** The key includes path, size, `mtime_ns`, render kind, and render version; filenames are hashes |
 | Basemap tiles | `cache/tiles/` | 1024 MB LRU by default. Only two whitelisted basemaps are proxied, with HTTP cache headers and ETag support |
-| Administrative regions | `cache/geocode-cache.json` | Contains only coordinate cells and place names. Safe to remove; fetched again on demand |
+| Resolved places / landmarks | `cache/geocode-cache.json` | Successful results for located photos (country, province, city, district, and display label) are written by rounded coordinate cell. Reloaded after restart and reused offline; failed requests are not cached. Contains no photos, only coordinate cells and place names |
 
 On a local library with thousands of photos, building the history cache reduced a rescan from well over ten seconds to about 0.6 seconds. Reopening the same map area serves every tile from the local disk cache, and rendered thumbnails remain reusable after a server restart. See [使用说明.md](使用说明.md) for detailed benchmarks and environment notes (in Chinese).
 
 ## Privacy and data boundaries
 
 - **Originals are never uploaded.** Photos are only read on this machine; EXIF is not written back, and files are never copied or moved.
-- **Administrative regions require a network request.** To display country / province / city / district, the coordinates of visible photos (not the photo file, filename, or other EXIF fields) are sent to BigDataCloud reverse geocoding. Subsequent lookups can be served from the local cache.
+- **Administrative regions require a network request.** To resolve the place label and country / province / city / district, the coordinates of visible located photos (not the photo file, filename, or other EXIF fields) are sent to BigDataCloud reverse geocoding. Successful results are cached on disk and reused across restarts; later lookups are served locally without another request.
 - **Basemaps require a network request.** On first visit to a new area, the local backend requests tiles from OpenStreetMap / Esri. Cached tiles are preferred afterward and remain available offline.
 - **Caches are sensitive derived data.** The history SQLite database stores paths, times, camera details, and coordinates in plain text; the render directory holds thumbnails generated from originals. They stay in the local `cache/` directory and are **never committed to Git or pushed to GitHub**. Stop the server and delete the whole `cache/` directory to rebuild from scratch.
 - This GitHub repository contains only source code, tests, documentation, third-party dependencies, and synthetic demo photos generated by script.
@@ -130,7 +130,7 @@ On a local library with thousands of photos, building the history cache reduced 
 python -m unittest discover -s tests -p "test_*.py" -v
 ```
 
-The 13 current unit tests cover basemap tile writes, LRU eviction, persistence and request coalescing, as well as photo-history cache hits/invalidation, retries for unreadable files, corrupt-database recovery, rendered-image disk caching, and reuse across instances. Tests do not read a real photo library or require internet access.
+The 16 current unit tests cover basemap tile writes, LRU eviction, persistence and request coalescing; photo-history cache hits/invalidation, retries for unreadable files, corrupt-database recovery, rendered-image disk caching and reuse across instances; and persistent resolved-place caching, restart reloads, failure handling, and the 2 GB render-cache default. Tests do not read a real photo library or require internet access.
 
 ## Project layout
 

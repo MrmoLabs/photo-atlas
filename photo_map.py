@@ -71,7 +71,7 @@ HISTORY_CACHE_STATUSES = ("located", "no_gps", "invalid_gps")
 HISTORY_CACHE_BATCH = 256
 HISTORY_CACHE_MAX_ROWS = 200000
 RENDER_DISK_CACHE_VERSION = 1
-RENDER_DISK_CACHE_MB = 512
+RENDER_DISK_CACHE_MB = 2048
 _AUTO_CACHE = object()
 
 
@@ -1058,6 +1058,10 @@ class ReverseGeocoder:
     def __init__(self, cache_path=None):
         self._cache_path = Path(cache_path) if cache_path else (APP_DIR / "cache" / "geocode-cache.json")
         self._lock = threading.RLock()
+        self._hits = 0
+        self._misses = 0
+        self._writes = 0
+        self._errors = 0
         self._inflight_lock = threading.Lock()
         self._inflight = {}
         self._gate = threading.Semaphore(2)
@@ -1073,8 +1077,10 @@ class ReverseGeocoder:
                 for key, value in raw["places"].items():
                     if isinstance(value, dict) and value.get("display"):
                         self._places[key] = value
-        except (OSError, ValueError):
+        except FileNotFoundError:
             pass
+        except (OSError, ValueError):
+            self._errors += 1
 
     def _save_cache_locked(self):
         try:
@@ -1083,8 +1089,10 @@ class ReverseGeocoder:
             tmp.write_text(json.dumps({"version": 1, "places": self._places}, ensure_ascii=False, indent=1),
                            encoding="utf-8")
             os.replace(tmp, self._cache_path)
+            return True
         except OSError:
-            pass  # read-only installs still work with the in-memory cache
+            self._errors += 1
+            return False  # read-only installs still work with the in-memory cache
 
     @staticmethod
     def cache_key(lat, lon):
@@ -1134,6 +1142,7 @@ class ReverseGeocoder:
         with self._lock:
             cached = self._places.get(key)
             if cached:
+                self._hits += 1
                 return dict(cached)
         with self._inflight_lock:
             event = self._inflight.get(key)
@@ -1146,19 +1155,47 @@ class ReverseGeocoder:
             with self._lock:
                 cached = self._places.get(key)
             if cached:
+                with self._lock:
+                    self._hits += 1
                 return dict(cached)
             raise GeocodeError("地区解析服务暂时不可用，请稍后重试")
         try:
             place = self._download(float(lat), float(lon))
+        except Exception:
+            with self._lock:
+                self._misses += 1
+                self._errors += 1
+            raise
+        try:
             place["fetched_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
             with self._lock:
                 self._places[key] = place
-                self._save_cache_locked()
+                self._misses += 1
+                if self._save_cache_locked():
+                    self._writes += 1
             return dict(place)
         finally:
             with self._inflight_lock:
                 self._inflight.pop(key, None)
             event.set()
+
+    def stats(self):
+        with self._lock:
+            try:
+                size_bytes = self._cache_path.stat().st_size
+            except OSError:
+                size_bytes = 0
+            return {
+                "ok": True,
+                "kind": "reverse-geocode",
+                "path": str(self._cache_path),
+                "entries": len(self._places),
+                "bytes": size_bytes,
+                "hits": self._hits,
+                "misses": self._misses,
+                "writes": self._writes,
+                "errors": self._errors,
+            }
 
 
 class TileFetchError(RuntimeError):
@@ -1499,6 +1536,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/cache-stats":
                 payload = self.manager.cache_stats()
                 payload["tiles"] = self.server.tile_cache.stats()
+                payload["places"] = self.server.geocoder.stats()
                 self._json(HTTPStatus.OK, payload)
                 return
             m = re.match(r"^/tiles/([a-z]+)/(\d+)/(\d+)/(\d+)$", path)
@@ -1709,7 +1747,7 @@ def main(argv=None):
     parser.add_argument("--tile-cache-mb", type=float, default=None, metavar="MB",
                         help="本地底图瓦片缓存上限（MB），默认 1024；也可用环境变量 PHOTO_MAP_TILE_CACHE_MB")
     parser.add_argument("--render-cache-mb", type=float, default=None, metavar="MB",
-                        help="缩略图/大图渲染结果的磁盘缓存上限（MB），默认 512；0 表示关闭，也可用环境变量 PHOTO_MAP_RENDER_CACHE_MB")
+                        help="缩略图/大图渲染结果的磁盘缓存上限（MB），默认 2048；0 表示关闭，也可用环境变量 PHOTO_MAP_RENDER_CACHE_MB")
     args = parser.parse_args(argv)
     folder = args.folder_opt or args.folder or os.environ.get("PHOTO_MAP_FOLDER") or None
     if args.ask_folder and not folder:
