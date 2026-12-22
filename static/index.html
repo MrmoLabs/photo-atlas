@@ -171,6 +171,33 @@
         </section>
       </div>
 
+      <section class="cache-notice" id="cache-notice" role="status" aria-live="polite" hidden>
+        <div class="cache-notice-head">
+          <span class="cache-notice-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24"><path d="M12 3.5 3.2 19h17.6L12 3.5Z"/><path d="M12 9.2v4.7M12 16.7h.01"/></svg>
+          </span>
+          <div class="cache-notice-copy">
+            <strong id="cache-notice-title">地图缓存空间不足</strong>
+            <span id="cache-notice-text"></span>
+          </div>
+        </div>
+        <div class="cache-usage" aria-hidden="true"><i id="cache-usage-fill"></i></div>
+        <div class="cache-usage-row"><span id="cache-usage-label"></span><span id="cache-prefetch-label"></span></div>
+        <div class="cache-actions">
+          <button type="button" class="cache-action" id="cache-clear-prefetch" hidden>清理预取瓦片</button>
+          <button type="button" class="cache-action" id="cache-clear-all">清理全部瓦片</button>
+          <button type="button" class="cache-action primary" id="cache-expand-btn">扩容</button>
+        </div>
+        <form class="cache-expand" id="cache-expand-form" hidden>
+          <label for="cache-limit-input">新上限</label>
+          <input id="cache-limit-input" type="number" min="1" max="1048576" step="256" value="4096" inputmode="numeric">
+          <span>MB</span>
+          <button type="submit" class="cache-action primary" id="cache-expand-apply">应用</button>
+          <button type="button" class="cache-action" id="cache-expand-cancel">取消</button>
+        </form>
+        <p class="cache-notice-msg" id="cache-notice-msg" hidden></p>
+      </section>
+
       <footer class="sidebar-footer" id="sidebar-footer" hidden>
         <button type="button" class="report-btn" id="report-btn">
           <span class="report-btn-icon" aria-hidden="true">

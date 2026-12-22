@@ -600,6 +600,7 @@ class ScanManager:
         self._items = []
         self._unlocated = []
         self._abs_by_id = []
+        self._located_preview = []
         self._image_cache = OrderedDict()
         self._image_cache_bytes = 0
         self._inflight = {}
@@ -632,6 +633,7 @@ class ScanManager:
             self._items = []
             self._unlocated = []
             self._abs_by_id = []
+            self._located_preview = []
             self._state = {
                 "token": token, "root": str(root), "state": "enumerating",
                 "total": 0, "processed": 0, "located": 0,
@@ -696,6 +698,8 @@ class ScanManager:
                     with self._lock:
                         if self._token != token:
                             return
+                        if record.get("status") == "located":
+                            self._located_preview.append((record["lat"], record["lon"]))
                         self._state["processed"] += 1
                         self._state["cache_hits"] += 1 if history_hit else 0
                         self._state["cache_misses"] += 0 if history_hit else 1
@@ -769,6 +773,13 @@ class ScanManager:
             if token is not None and self._token != token:
                 return {"token": token, "state": "superseded", "message": "这次扫描已被新的扫描取代"}
             return dict(self._state)
+
+    def located_points(self, token=None):
+        """Lightweight GPS-only snapshot for background map warming."""
+        with self._lock:
+            if token is not None and self._token != token:
+                return []
+            return list(self._located_preview)
 
     def result(self, token=None) -> dict:
         with self._lock:
@@ -1216,15 +1227,20 @@ TILE_PROVIDERS = {
         "max_zoom": 19,
     },
 }
-DEFAULT_TILE_CACHE_MB = 1024
+DEFAULT_TILE_CACHE_MB = 2048
+TILE_PREFETCH_HIGH_WATER = 0.80
+TILE_WARN_RATIO = 0.90
+TILE_SOURCES = ("interactive", "prefetch")
 
 
 class TileCache:
-    """Polite on-demand basemap proxy with a persistent disk LRU cache.
+    """Large unified disk cache for basemap tiles with explicit cleanup.
 
-    Only the two whitelisted providers and valid slippy-map coordinates can be
-    requested. Tiles are fetched on a cache miss, stored atomically under
-    cache/tiles, and the least-recently-used files are evicted when over quota.
+    Files are never evicted automatically. Entries are tagged interactive or
+    prefetch in a small SQLite sidecar. Background warming stops at the 80%
+    high-water mark; interactive browsing may fill the remaining space. At
+    100% new tiles are still served but are no longer written until the user
+    clears cache data or raises the limit.
     """
 
     def __init__(self, root, max_bytes, fetcher=None):
@@ -1235,53 +1251,132 @@ class TileCache:
         self._inflight = {}
         self._gate = threading.Semaphore(6)
         self._entries = OrderedDict()  # (provider, z, x, y) -> bytes
+        self._sources = {}             # (provider, z, x, y) -> interactive | prefetch
         self._total = 0
         self._hits = 0
         self._misses = 0
         self._errors = 0
+        self._promotions = 0
+        self._prefetch_hits = 0
+        self._prefetch_misses = 0
+        self._prefetch_capacity_skips = 0
+        self._skipped_writes = 0
+        self._cleared_entries = 0
+        self._cleared_bytes = 0
+        self._clear_generation = 0
+        self._conn = None
         self._fetcher = fetcher or self._download_tile
+        self._open_index()
         self._load_existing()
 
+    # -- metadata index -----------------------------------------------------
+    def _connect_index(self):
+        self.root.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(self.root / "_tile-index.sqlite3"), timeout=8, check_same_thread=False)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS tiles ("
+            "provider TEXT NOT NULL, z INTEGER NOT NULL, x INTEGER NOT NULL, y INTEGER NOT NULL, "
+            "size INTEGER NOT NULL, source TEXT NOT NULL, PRIMARY KEY(provider, z, x, y))"
+        )
+        conn.commit()
+        return conn
+
+    def _open_index(self):
+        try:
+            self._conn = self._connect_index()
+        except (sqlite3.Error, OSError):
+            self._errors += 1
+            self._conn = None
+            for suffix in ("", "-wal", "-shm"):
+                bad = Path(str(self.root / "_tile-index.sqlite3") + suffix)
+                if bad.exists():
+                    try:
+                        os.replace(bad, bad.with_name(bad.name + ".corrupt"))
+                    except OSError:
+                        pass
+            try:
+                self._conn = self._connect_index()
+            except (sqlite3.Error, OSError):
+                self._errors += 1
+                self._conn = None
+
+    def _persist_tile_locked(self, key, size, source):
+        if self._conn is None:
+            return
+        try:
+            self._conn.execute(
+                "INSERT INTO tiles(provider,z,x,y,size,source) VALUES(?,?,?,?,?,?) "
+                "ON CONFLICT(provider,z,x,y) DO UPDATE SET size=excluded.size, source=excluded.source",
+                (*key, int(size), source),
+            )
+            self._conn.commit()
+        except sqlite3.Error:
+            self._errors += 1
+
     def _load_existing(self):
-        found = []
-        if self.max_bytes <= 0:
-            return  # disk caching disabled; leave any existing cache untouched
-        if self.root.is_dir():
-            for provider, cfg in TILE_PROVIDERS.items():
-                base = self.root / provider
-                if not base.is_dir():
-                    continue
-                for zdir in base.iterdir():
-                    if not zdir.is_dir() or not zdir.name.isdigit():
-                        continue
-                    z = int(zdir.name)
-                    if z > cfg["max_zoom"]:
-                        continue
-                    for xdir in zdir.iterdir():
-                        if not xdir.is_dir() or not xdir.name.isdigit():
-                            continue
-                        x = int(xdir.name)
-                        n = 1 << z
-                        if x >= n:
-                            continue
-                        for tile_file in xdir.iterdir():
-                            if (not tile_file.is_file() or tile_file.suffix.lower() != "." + cfg["ext"]
-                                    or not tile_file.stem.isdigit()):
-                                continue
-                            y = int(tile_file.stem)
-                            if y >= n:
-                                continue
-                            try:
-                                stat = tile_file.stat()
-                            except OSError:
-                                continue
-                            found.append((stat.st_mtime_ns, (provider, z, x, y), stat.st_size))
-        found.sort(key=lambda item: item[0])  # oldest first = evicted first
-        for _mtime, key, size in found:
-            self._entries[key] = size
-            self._total += size
         with self._lock:
-            self._evict_locked()
+            self._entries.clear()
+            self._sources.clear()
+            self._total = 0
+            if self.max_bytes <= 0:
+                return  # caching disabled; leave existing files untouched
+            found = []
+            if self.root.is_dir():
+                for provider, cfg in TILE_PROVIDERS.items():
+                    base = self.root / provider
+                    if not base.is_dir():
+                        continue
+                    for zdir in base.iterdir():
+                        if not zdir.is_dir() or not zdir.name.isdigit():
+                            continue
+                        z = int(zdir.name)
+                        if z > cfg["max_zoom"]:
+                            continue
+                        for xdir in zdir.iterdir():
+                            if not xdir.is_dir() or not xdir.name.isdigit():
+                                continue
+                            x = int(xdir.name)
+                            n = 1 << z
+                            if x >= n:
+                                continue
+                            for tile_file in xdir.iterdir():
+                                if (not tile_file.is_file() or tile_file.suffix.lower() != "." + cfg["ext"]
+                                        or not tile_file.stem.isdigit()):
+                                    continue
+                                y = int(tile_file.stem)
+                                if y >= n:
+                                    continue
+                                try:
+                                    stat = tile_file.stat()
+                                except OSError:
+                                    continue
+                                found.append((stat.st_mtime_ns, (provider, z, x, y), stat.st_size))
+            previous = {}
+            if self._conn is not None:
+                try:
+                    for provider, z, x, y, size, source in self._conn.execute(
+                            "SELECT provider,z,x,y,size,source FROM tiles"):
+                        previous[(provider, z, x, y)] = (size, source)
+                except sqlite3.Error:
+                    self._errors += 1
+            rows = []
+            for _mtime, key, size in sorted(found, key=lambda item: item[0]):
+                old = previous.get(key)
+                source = old[1] if old and old[0] == size and old[1] in TILE_SOURCES else "interactive"
+                self._entries[key] = size
+                self._sources[key] = source
+                self._total += size
+                rows.append((*key, size, source))
+            if self._conn is not None:
+                try:
+                    self._conn.execute("DELETE FROM tiles")
+                    self._conn.executemany(
+                        "INSERT INTO tiles(provider,z,x,y,size,source) VALUES(?,?,?,?,?,?)", rows)
+                    self._conn.commit()
+                except sqlite3.Error:
+                    self._errors += 1
 
     def _path(self, provider, z, x, y):
         return self.root / provider / str(z) / str(x) / ("%d.%s" % (y, TILE_PROVIDERS[provider]["ext"]))
@@ -1302,54 +1397,80 @@ class TileCache:
 
     def _read_cached_locked(self, key):
         if key not in self._entries:
-            return None  # includes disk caching disabled (max_bytes <= 0)
+            return None
         path = self._path(*key)
         try:
             data = path.read_bytes()
         except OSError:
-            if key in self._entries:
-                self._total -= self._entries.pop(key)
+            old = self._entries.pop(key, 0)
+            self._sources.pop(key, None)
+            self._total -= old
+            if self._conn is not None:
+                try:
+                    self._conn.execute(
+                        "DELETE FROM tiles WHERE provider=? AND z=? AND x=? AND y=?", key)
+                    self._conn.commit()
+                except sqlite3.Error:
+                    self._errors += 1
             return None
         self._entries.move_to_end(key)
         return data
 
-    def _evict_locked(self):
-        while self._total > self.max_bytes and self._entries:
-            old_key, size = self._entries.popitem(last=False)
-            self._total -= size
-            try:
-                self._path(*old_key).unlink()
-            except OSError:
-                pass
+    def _set_source_locked(self, key, source):
+        if self._sources.get(key) == source:
+            return
+        self._sources[key] = source
+        self._persist_tile_locked(key, self._entries[key], source)
 
-    def _store(self, key, data):
+    def _prefetch_limit_locked(self):
+        return int(self.max_bytes * TILE_PREFETCH_HIGH_WATER) if self.max_bytes > 0 else 0
+
+    def _store(self, key, data, source, generation):
         if self.max_bytes <= 0:
-            return
-        path = self._path(*key)
-        tmp = path.with_name(".%s.%s.%s.part" % (path.name, os.getpid(), threading.get_ident()))
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            tmp.write_bytes(data)
-            os.replace(tmp, path)
-        except OSError:
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
-            return
+            return False
         with self._lock:
-            old = self._entries.pop(key, None)
-            if old is not None:
-                self._total -= old
-            self._entries[key] = len(data)
-            self._total += len(data)
-            self._evict_locked()
+            if generation != self._clear_generation:
+                return False
+            size = len(data)
+            if key in self._entries:
+                if source == "interactive" and self._sources.get(key) != "interactive":
+                    self._set_source_locked(key, "interactive")
+                return True
+            if self._total + size > self.max_bytes:
+                if source == "prefetch":
+                    self._prefetch_capacity_skips += 1
+                else:
+                    self._skipped_writes += 1
+                return False
+            # Admission is checked before a tile starts: one in-flight tile may
+            # cross the 80% high-water mark slightly, then warming stops.
+            if source == "prefetch" and self._total >= self._prefetch_limit_locked():
+                self._prefetch_capacity_skips += 1
+                return False
+            path = self._path(*key)
+            tmp = path.with_name(".%s.%s.%s.part" % (path.name, os.getpid(), threading.get_ident()))
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                tmp.write_bytes(data)
+                os.replace(tmp, path)
+            except OSError:
+                self._errors += 1
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+                return False
+            self._entries[key] = size
+            self._sources[key] = source
+            self._total += size
+            self._persist_tile_locked(key, size, source)
+            return True
 
     def _download_tile(self, provider, z, x, y):
         cfg = TILE_PROVIDERS[provider]
         url = cfg["url"].format(z=z, x=x, y=y)
         request = urllib.request.Request(url, headers={
-            "User-Agent": "PhotoAtlasLocal/1.2 (local personal photo map; on-demand tile cache)",
+            "User-Agent": "PhotoAtlasLocal/1.3 (local personal photo map; on-demand tile cache)",
             "Accept": "image/png,image/jpeg,image/*;q=0.8",
         })
         last_error = "底图服务暂时不可用"
@@ -1372,14 +1493,26 @@ class TileCache:
                 time.sleep(0.4)
         raise TileFetchError(last_error)
 
-    def get(self, provider, z, x, y):
-        """Return (bytes, content_type, state, etag); state is HIT or MISS."""
+    def get(self, provider, z, x, y, source="interactive"):
+        """Return (bytes, content_type, state, etag).
+
+        Interactive hits promote a prefetch entry. New tiles are returned even
+        when full, but are only persisted while within the configured quota.
+        """
         self.validate(provider, z, x, y)
+        if source not in TILE_SOURCES:
+            raise ValueError("未知的缓存来源")
         key = (provider, z, x, y)
         with self._lock:
+            generation = self._clear_generation
             data = self._read_cached_locked(key)
             if data is not None:
                 self._hits += 1
+                if source == "prefetch":
+                    self._prefetch_hits += 1
+                elif self._sources.get(key) == "prefetch":
+                    self._set_source_locked(key, "interactive")
+                    self._promotions += 1
                 return data, TILE_PROVIDERS[provider]["content_type"], "HIT", self.etag(data)
         with self._inflight_lock:
             event = self._inflight.get(key)
@@ -1393,8 +1526,14 @@ class TileCache:
                 data = self._read_cached_locked(key)
                 if data is not None:
                     self._hits += 1
+                    if source == "prefetch":
+                        self._prefetch_hits += 1
+                    elif self._sources.get(key) == "prefetch":
+                        self._set_source_locked(key, "interactive")
+                        self._promotions += 1
                     return data, TILE_PROVIDERS[provider]["content_type"], "HIT", self.etag(data)
-            raise TileFetchError("底图瓦片加载超时")
+            # The leader may have skipped storing (e.g. capacity); fetch directly.
+            return self.get(provider, z, x, y, source)
         try:
             try:
                 data = self._fetcher(provider, z, x, y)
@@ -1409,26 +1548,416 @@ class TileCache:
                     self._errors += 1
                 raise TileFetchError("加载底图瓦片失败（%s）" % type(exc).__name__)
             data = bytes(data)
-            self._store(key, data)
+            stored = self._store(key, data, source, generation)
             with self._lock:
                 self._misses += 1
-            return data, TILE_PROVIDERS[provider]["content_type"], "MISS", self.etag(data)
+                if source == "prefetch":
+                    self._prefetch_misses += 1
+            state = "MISS" if source == "interactive" or stored else "SKIPPED"
+            return data, TILE_PROVIDERS[provider]["content_type"], state, self.etag(data)
         finally:
             with self._inflight_lock:
                 self._inflight.pop(key, None)
             event.set()
 
+    def has(self, provider, z, x, y):
+        with self._lock:
+            return (provider, z, x, y) in self._entries
+
+    def prefetch_allowed(self):
+        with self._lock:
+            return (self.max_bytes > 0 and self._total < self.max_bytes
+                    and self._total < self._prefetch_limit_locked())
+
+    def clear(self, scope="prefetch"):
+        if scope not in ("prefetch", "all"):
+            raise ValueError("未知的清理范围")
+        with self._lock:
+            self._clear_generation += 1
+            keys = [key for key in self._entries if scope == "all" or self._sources.get(key) == "prefetch"]
+            removed_bytes = 0
+            for key in keys:
+                size = self._entries.pop(key, 0)
+                self._sources.pop(key, None)
+                removed_bytes += size
+                self._total -= size
+                try:
+                    self._path(*key).unlink()
+                except OSError:
+                    pass
+                if self._conn is not None:
+                    try:
+                        self._conn.execute(
+                            "DELETE FROM tiles WHERE provider=? AND z=? AND x=? AND y=?", key)
+                    except sqlite3.Error:
+                        self._errors += 1
+            if self._conn is not None:
+                try:
+                    self._conn.commit()
+                except sqlite3.Error:
+                    self._errors += 1
+            self._cleared_entries += len(keys)
+            self._cleared_bytes += removed_bytes
+            return {"ok": True, "scope": scope, "removed_entries": len(keys),
+                    "removed_bytes": removed_bytes}
+
+    def set_limit(self, max_bytes):
+        new_limit = max(0, int(max_bytes))
+        with self._lock:
+            was_disabled = self.max_bytes <= 0
+            self.max_bytes = new_limit
+            if was_disabled and new_limit > 0:
+                self._load_existing()
+            return self.stats()
+
     def stats(self):
         with self._lock:
+            prefetch_bytes = 0
+            prefetch_entries = 0
+            for key, size in self._entries.items():
+                if self._sources.get(key) == "prefetch":
+                    prefetch_bytes += size
+                    prefetch_entries += 1
+            ratio = (self._total / self.max_bytes) if self.max_bytes > 0 else 0
+            if self.max_bytes <= 0:
+                pressure = "disabled"
+            elif self._total >= self.max_bytes:
+                pressure = "full"
+            elif self._total >= int(self.max_bytes * TILE_WARN_RATIO):
+                pressure = "warning"
+            elif self._total >= self._prefetch_limit_locked():
+                pressure = "prefetch_paused"
+            else:
+                pressure = "ok"
             return {
                 "ok": True,
                 "entries": len(self._entries),
                 "bytes": self._total,
                 "max_bytes": self.max_bytes,
+                "prefetch_high_water_bytes": self._prefetch_limit_locked(),
+                "prefetch_bytes": prefetch_bytes,
+                "prefetch_entries": prefetch_entries,
+                "interactive_bytes": self._total - prefetch_bytes,
+                "usage_ratio": round(ratio, 4),
+                "pressure": pressure,
                 "hits": self._hits,
                 "misses": self._misses,
                 "errors": self._errors,
+                "promotions": self._promotions,
+                "prefetch_hits": self._prefetch_hits,
+                "prefetch_misses": self._prefetch_misses,
+                "prefetch_capacity_skips": self._prefetch_capacity_skips,
+                "skipped_writes": self._skipped_writes,
+                "cleared_entries": self._cleared_entries,
+                "cleared_bytes": self._cleared_bytes,
                 "root": str(self.root),
+            }
+
+    def close(self):
+        with self._lock:
+            if self._conn is not None:
+                try:
+                    self._conn.close()
+                except sqlite3.Error:
+                    pass
+                self._conn = None
+
+
+class TilePrefetcher(threading.Thread):
+    """Low-priority background warmer driven by located GPS and browser idle state."""
+
+    DETAIL_ZOOM = 15
+    RATE_INTERVAL = 0.35
+    STALE_REPORT_SECONDS = 8.0
+    MAX_PLAN_TILES = 30000
+
+    def __init__(self, cache, manager, enabled=True, rate_interval=None, stale_after=None):
+        super().__init__(daemon=True, name="tile-prefetch")
+        self.cache = cache
+        self.manager = manager
+        self.enabled = bool(enabled)
+        self.rate_interval = self.RATE_INTERVAL if rate_interval is None else float(rate_interval)
+        self.stale_after = self.STALE_REPORT_SECONDS if stale_after is None else float(stale_after)
+        self._stop_event = threading.Event()
+        self._wake_event = threading.Event()
+        self._lock = threading.RLock()
+        self._activity = "idle" if enabled else "disabled"
+        self._last_report = 0.0
+        self._center = None
+        self._zoom = None
+        self._viewport = None
+        self._maintenance = False
+        self._queue = []
+        self._queue_index = 0
+        self._plan_sig = None
+        self._planned_points = 0
+        self._fetched = 0
+        self._existing = 0
+        self._errors = 0
+        self._bytes_fetched = 0
+        self._next_allowed = 0.0
+        self._last_error = None
+        self._state = "disabled" if not enabled else "waiting"
+
+    def stop(self):
+        self._stop_event.set()
+        self._wake_event.set()
+        if self.is_alive():
+            self.join(timeout=2.5)
+
+    def note_activity(self, payload):
+        state = payload.get("state")
+        if state not in ("idle", "interacting", "hidden"):
+            raise ValueError("未知的预取活动状态")
+        center = payload.get("center")
+        zoom = payload.get("zoom")
+        viewport = payload.get("viewport")
+        parsed_center = parsed_viewport = None
+        parsed_zoom = None
+        if center is not None:
+            if (not isinstance(center, (list, tuple)) or len(center) != 2
+                    or any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) for v in center)
+                    or not (-85.1 <= center[0] <= 85.1) or not (-540.0 <= center[1] <= 540.0)):
+                raise ValueError("地图中心坐标无效")
+            parsed_center = (float(center[0]), float(center[1]))
+        if zoom is not None:
+            if isinstance(zoom, bool) or not isinstance(zoom, (int, float)) or not math.isfinite(zoom):
+                raise ValueError("地图缩放级别无效")
+            parsed_zoom = max(0, min(19, int(round(zoom))))
+        if viewport is not None:
+            if (not isinstance(viewport, (list, tuple)) or len(viewport) != 2
+                    or any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) for v in viewport)
+                    or not (64 <= viewport[0] <= 12000 and 64 <= viewport[1] <= 12000)):
+                raise ValueError("地图窗口尺寸无效")
+            parsed_viewport = (int(round(viewport[0])), int(round(viewport[1])))
+        with self._lock:
+            self._activity = state
+            self._last_report = time.monotonic()
+            if parsed_center is not None:
+                self._center = parsed_center
+            if parsed_zoom is not None:
+                self._zoom = parsed_zoom
+            if parsed_viewport is not None:
+                self._viewport = parsed_viewport
+        self._wake_event.set()
+        return {"ok": True, "state": state}
+
+    def note_interactive_tile(self):
+        with self._lock:
+            self._activity = "interacting"
+            self._last_report = time.monotonic()
+        self._wake_event.set()
+
+    def wake(self):
+        self._wake_event.set()
+
+    @staticmethod
+    def _distance_km(a_lat, a_lon, b_lat, b_lon):
+        p1, p2 = math.radians(a_lat), math.radians(b_lat)
+        dp = p2 - p1
+        dl = math.radians(b_lon - a_lon)
+        h = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+        return 6371.0088 * 2 * math.asin(min(1.0, math.sqrt(h)))
+
+    @classmethod
+    def _tile_xy(cls, lat, lon, z):
+        n = 1 << z
+        lat = max(-85.05112878, min(85.05112878, float(lat)))
+        x = ((float(lon) + 180.0) / 360.0 * n)
+        y = (1.0 - math.asinh(math.tan(math.radians(lat))) / math.pi) / 2.0 * n
+        return x, y
+
+    @classmethod
+    def viewport_tiles(cls, lat, lon, zoom, width, height, padding_tiles=0.5):
+        """Tile coordinates covering a viewport centered on lat/lon at zoom."""
+        z = max(0, min(int(zoom), TILE_PROVIDERS["streets"]["max_zoom"]))
+        n = 1 << z
+        cx, cy = cls._tile_xy(lat, lon, z)
+        half_w = width / (2.0 * 256.0) + padding_tiles
+        half_h = height / (2.0 * 256.0) + padding_tiles
+        xmin = max(0, math.floor(cx - half_w))
+        xmax = min(n - 1, math.floor(cx + half_w))
+        ymin = max(0, math.floor(cy - half_h))
+        ymax = min(n - 1, math.floor(cy + half_h))
+        return [(x, y) for x in range(xmin, xmax + 1) for y in range(ymin, ymax + 1)]
+
+    def build_plan(self, points, center, zoom, viewport):
+        """Return deduplicated streets tiles, nearest photo views first."""
+        width, height = viewport or (1100, 900)
+        zoom = max(0, min(int(zoom if zoom is not None else 3), TILE_PROVIDERS["streets"]["max_zoom"]))
+        center = center or (26.0, 88.0)
+        tasks = []
+        seen = set()
+
+        def add(z, x, y):
+            if len(tasks) >= self.MAX_PLAN_TILES:
+                return False
+            key = ("streets", z, x, y)
+            if key not in seen:
+                seen.add(key)
+                tasks.append(key)
+            return True
+
+        # A thin halo around the current interactive view for smoother panning.
+        for x, y in self.viewport_tiles(center[0], center[1], zoom, width, height, padding_tiles=1.4):
+            add(zoom, x, y)
+
+        # Individual photo views predicted when a card or marker is selected.
+        unique = {}
+        for lat, lon in points:
+            unique[(round(float(lat), 6), round(float(lon), 6))] = (float(lat), float(lon))
+        ranked = sorted(unique.values(),
+                        key=lambda p: self._distance_km(center[0], center[1], p[0], p[1]))
+        detail_zoom = self.DETAIL_ZOOM
+        for lat, lon in ranked:
+            for x, y in self.viewport_tiles(lat, lon, detail_zoom, width, height, padding_tiles=0.5):
+                if not add(detail_zoom, x, y):
+                    return tasks
+        return tasks
+
+    def _drop_plan_locked(self):
+        self._queue = []
+        self._queue_index = 0
+        self._plan_sig = None
+        self._planned_points = 0
+
+    def clear_cache(self, scope):
+        with self._lock:
+            self._maintenance = True
+            self._drop_plan_locked()
+        self._wake_event.set()
+        try:
+            return self.cache.clear(scope)
+        finally:
+            with self._lock:
+                self._maintenance = False
+            self._wake_event.set()
+
+    def notify_capacity_changed(self):
+        self._wake_event.set()
+
+    def run(self):
+        while not self._stop_event.is_set():
+            self._wake_event.wait(timeout=0.1)
+            self._wake_event.clear()
+            if self._stop_event.is_set():
+                break
+            try:
+                self._tick()
+            except Exception as exc:  # background warming must never kill the server
+                with self._lock:
+                    self._errors += 1
+                    self._last_error = "%s: %s" % (type(exc).__name__, exc)
+                    self._state = "error"
+                self._stop_event.wait(0.5)
+
+    def _tick(self):
+        now = time.monotonic()
+        with self._lock:
+            if not self.enabled:
+                self._state = "disabled"
+                return
+            if self._maintenance:
+                self._state = "maintenance"
+                return
+            activity = self._activity
+            last_report = self._last_report
+            center, zoom, viewport = self._center, self._zoom, self._viewport
+        scan = self.manager.status()
+        token = scan.get("token")
+        if (activity != "idle" or last_report <= 0 or now - last_report > self.stale_after):
+            with self._lock:
+                if self._plan_sig is not None and self._plan_sig[0] != token:
+                    self._drop_plan_locked()
+                if activity == "hidden":
+                    self._state = "paused_hidden"
+                elif activity == "interacting":
+                    self._state = "paused_interacting"
+                elif last_report <= 0 or now - last_report > self.stale_after:
+                    self._state = "waiting"
+                else:
+                    self._state = "waiting"
+            return
+        points = self.manager.located_points(token)
+        if not points or center is None or zoom is None or viewport is None:
+            with self._lock:
+                self._drop_plan_locked()
+                self._state = "idle_no_points"
+            return
+        if not self.cache.prefetch_allowed():
+            with self._lock:
+                self._state = "capacity_high"
+            return
+        sig = (token, round(center[0], 5), round(center[1], 5), int(zoom), viewport[0], viewport[1], len(points))
+        with self._lock:
+            if sig != self._plan_sig:
+                self._queue = self.build_plan(points, center, zoom, viewport)
+                self._queue_index = 0
+                self._plan_sig = sig
+                self._planned_points = len(points)
+            queue, index = self._queue, self._queue_index
+        # Skip already-cached tiles without occupying the rate budget.
+        while index < len(queue) and index - self._queue_index < 500:
+            if self.cache.has(*queue[index]):
+                index += 1
+                with self._lock:
+                    self._existing += 1
+                    self._queue_index = index
+            else:
+                break
+        if index >= len(queue):
+            with self._lock:
+                self._queue_index = index
+                self._state = "complete"
+            return
+        if now < self._next_allowed:
+            with self._lock:
+                self._state = "prefetching"
+            return
+        key = queue[index]
+        with self._lock:
+            self._state = "prefetching"
+        try:
+            data, _ctype, result_state, _etag = self.cache.get(*key, source="prefetch")
+        except TileFetchError as exc:
+            with self._lock:
+                self._errors += 1
+                self._last_error = str(exc)
+                self._next_allowed = time.monotonic() + min(30.0, max(1.0, self.rate_interval * (2 ** min(self._errors, 6))))
+            return
+        with self._lock:
+            self._next_allowed = time.monotonic() + max(0.0, self.rate_interval)
+            self._last_error = None
+            if result_state == "SKIPPED":
+                self._state = "capacity_high"
+                return
+            self._queue_index = index + 1
+            if result_state == "HIT":
+                self._existing += 1
+            else:
+                self._fetched += 1
+                self._bytes_fetched += len(data)
+
+    def stats(self):
+        with self._lock:
+            queued = len(self._queue)
+            return {
+                "ok": True,
+                "enabled": self.enabled,
+                "state": self._state,
+                "activity": self._activity,
+                "token": self._plan_sig[0] if self._plan_sig else None,
+                "points": self._planned_points,
+                "queued": queued,
+                "processed": min(self._queue_index, queued),
+                "fetched": self._fetched,
+                "existing": self._existing,
+                "errors": self._errors,
+                "bytes_fetched": self._bytes_fetched,
+                "last_error": self._last_error,
+                "rate_interval_seconds": self.rate_interval,
+                "detail_zoom": self.DETAIL_ZOOM,
+                "stale_after_seconds": self.stale_after,
             }
 
 
@@ -1436,21 +1965,71 @@ class PhotoMapServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = False
 
-    def __init__(self, address, manager, tile_cache_dir=None, tile_cache_bytes=None):
+    def __init__(self, address, manager, tile_cache_dir=None, tile_cache_bytes=None,
+                 prefetch_enabled=True, prefetcher_rate=None, settings_path=None,
+                 start_prefetcher=True):
         self.manager = manager
         self.folder_picker = FolderPicker()
         self.geocoder = ReverseGeocoder()
+        self._settings_lock = threading.Lock()
+        self.settings_path = Path(settings_path) if settings_path else (APP_DIR / "cache" / "cache-settings.json")
         if tile_cache_bytes is None:
-            try:
-                tile_cache_mb = max(0.0, float(os.environ.get("PHOTO_MAP_TILE_CACHE_MB", DEFAULT_TILE_CACHE_MB)))
-            except ValueError:
-                tile_cache_mb = DEFAULT_TILE_CACHE_MB
-            tile_cache_bytes = int(tile_cache_mb * 1024 * 1024)
+            env_limit = os.environ.get("PHOTO_MAP_TILE_CACHE_MB")
+            if env_limit is not None:
+                try:
+                    tile_cache_bytes = int(max(0.0, float(env_limit)) * 1024 * 1024)
+                except ValueError:
+                    tile_cache_bytes = int(DEFAULT_TILE_CACHE_MB * 1024 * 1024)
+            else:
+                saved = self._load_settings().get("tile_cache_bytes")
+                if isinstance(saved, int) and not isinstance(saved, bool) and saved > 0:
+                    tile_cache_bytes = saved
+                else:
+                    tile_cache_bytes = int(DEFAULT_TILE_CACHE_MB * 1024 * 1024)
         if tile_cache_dir is None:
             tile_cache_dir = os.environ.get("PHOTO_MAP_TILE_CACHE_DIR") or None
         self.tile_cache = TileCache(Path(tile_cache_dir) if tile_cache_dir else APP_DIR / "cache" / "tiles",
                                     tile_cache_bytes)
+        if not prefetch_enabled or os.environ.get("PHOTO_MAP_PREFETCH", "1") == "0":
+            prefetch_enabled = False
+        self.prefetcher = TilePrefetcher(self.tile_cache, manager, enabled=prefetch_enabled,
+                                         rate_interval=prefetcher_rate)
         super().__init__(address, Handler)
+        if start_prefetcher and prefetch_enabled:
+            self.prefetcher.start()
+
+    def _load_settings(self):
+        try:
+            data = json.loads(self.settings_path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def set_tile_cache_limit_mb(self, limit_mb):
+        if (isinstance(limit_mb, bool) or not isinstance(limit_mb, (int, float))
+                or not math.isfinite(limit_mb) or not (1 <= limit_mb <= 1048576)):
+            raise ValueError("缓存上限需为 1–1048576 MB 的数字")
+        new_bytes = int(limit_mb * 1024 * 1024)
+        stats = self.tile_cache.set_limit(new_bytes)
+        with self._settings_lock:
+            try:
+                self.settings_path.parent.mkdir(parents=True, exist_ok=True)
+                settings = self._load_settings()
+                settings["tile_cache_bytes"] = new_bytes
+                tmp = self.settings_path.with_name(self.settings_path.name + ".tmp")
+                tmp.write_text(json.dumps(settings, ensure_ascii=False, indent=1), encoding="utf-8")
+                os.replace(tmp, self.settings_path)
+            except OSError:
+                pass  # runtime limit still applies even if the local setting cannot be saved
+        self.prefetcher.notify_capacity_changed()
+        return stats
+
+    def server_close(self):
+        try:
+            self.prefetcher.stop()
+        finally:
+            self.tile_cache.close()
+            super().server_close()
 
     def handle_error(self, request, client_address):
         error = sys.exc_info()[1]
@@ -1537,11 +2116,13 @@ class Handler(BaseHTTPRequestHandler):
                 payload = self.manager.cache_stats()
                 payload["tiles"] = self.server.tile_cache.stats()
                 payload["places"] = self.server.geocoder.stats()
+                payload["prefetch"] = self.server.prefetcher.stats()
                 self._json(HTTPStatus.OK, payload)
                 return
             m = re.match(r"^/tiles/([a-z]+)/(\d+)/(\d+)/(\d+)$", path)
             if m:
                 provider, z, x, y = m.group(1), int(m.group(2)), int(m.group(3)), int(m.group(4))
+                self.server.prefetcher.note_interactive_tile()
                 try:
                     data, content_type, cache_state, etag = self.server.tile_cache.get(provider, z, x, y)
                 except ValueError as exc:
@@ -1654,7 +2235,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         try:
             path = urlparse(self.path).path
-            if path not in ("/api/scan", "/api/pick-folder", "/api/cancel", "/api/reveal"):
+            if path not in ("/api/scan", "/api/pick-folder", "/api/cancel", "/api/reveal",
+                            "/api/prefetch/activity", "/api/cache/clean", "/api/cache/tile-limit"):
                 self._error(HTTPStatus.NOT_FOUND, "接口不存在")
                 return
             try:
@@ -1678,6 +2260,33 @@ class Handler(BaseHTTPRequestHandler):
                     self._error(HTTPStatus.BAD_REQUEST, "请求格式无效")
                     return
                 self._json(HTTPStatus.OK, self.manager.cancel(token))
+                return
+            if path == "/api/prefetch/activity":
+                try:
+                    result = self.server.prefetcher.note_activity(payload)
+                except ValueError as exc:
+                    self._error(HTTPStatus.BAD_REQUEST, str(exc))
+                else:
+                    self._json(HTTPStatus.OK, result)
+                return
+            if path == "/api/cache/clean":
+                scope = payload.get("scope")
+                if scope not in ("prefetch", "all"):
+                    self._error(HTTPStatus.BAD_REQUEST, "清理范围无效")
+                    return
+                result = self.server.prefetcher.clear_cache(scope)
+                result["tiles"] = self.server.tile_cache.stats()
+                result["prefetch"] = self.server.prefetcher.stats()
+                self._json(HTTPStatus.OK, result)
+                return
+            if path == "/api/cache/tile-limit":
+                try:
+                    tile_stats = self.server.set_tile_cache_limit_mb(payload.get("limit_mb"))
+                except ValueError as exc:
+                    self._error(HTTPStatus.BAD_REQUEST, str(exc))
+                else:
+                    self._json(HTTPStatus.OK, {"ok": True, "tiles": tile_stats,
+                                               "prefetch": self.server.prefetcher.stats()})
                 return
             if path == "/api/reveal":
                 token, item_id = payload.get("token"), payload.get("id")
@@ -1745,7 +2354,9 @@ def main(argv=None):
     parser.add_argument("--no-browser", action="store_true", help="启动后不自动打开浏览器")
     parser.add_argument("--ask-folder", action="store_true", help="启动时在终端询问照片文件夹路径（供启动脚本使用）")
     parser.add_argument("--tile-cache-mb", type=float, default=None, metavar="MB",
-                        help="本地底图瓦片缓存上限（MB），默认 1024；也可用环境变量 PHOTO_MAP_TILE_CACHE_MB")
+                        help="本地底图瓦片缓存上限（MB），默认 2048（2 GB）；也可用环境变量 PHOTO_MAP_TILE_CACHE_MB")
+    parser.add_argument("--no-tile-prefetch", action="store_true",
+                        help="关闭空闲时根据照片 GPS 的后台瓦片预加载；也可用环境变量 PHOTO_MAP_PREFETCH=0")
     parser.add_argument("--render-cache-mb", type=float, default=None, metavar="MB",
                         help="缩略图/大图渲染结果的磁盘缓存上限（MB），默认 2048；0 表示关闭，也可用环境变量 PHOTO_MAP_RENDER_CACHE_MB")
     args = parser.parse_args(argv)
@@ -1788,7 +2399,8 @@ def main(argv=None):
     httpd = None
     for port in range(port_start, port_start + 30):
         try:
-            httpd = PhotoMapServer(("127.0.0.1", port), manager, tile_cache_bytes=tile_cache_bytes)
+            httpd = PhotoMapServer(("127.0.0.1", port), manager, tile_cache_bytes=tile_cache_bytes,
+                                   prefetch_enabled=not args.no_tile_prefetch)
             break
         except OSError:
             continue
@@ -1804,6 +2416,10 @@ def main(argv=None):
     print("  底图瓦片缓存：%s（上限 %.0f MB，已有 %.1f MB / %d 张）" % (
         cache_stats["root"], cache_stats["max_bytes"] / (1024 * 1024),
         cache_stats["bytes"] / (1024 * 1024), cache_stats["entries"]))
+    if httpd.prefetcher.enabled:
+        print("  后台瓦片预加载：已启用（仅在浏览器空闲时低速运行，达到 80% 高水位后停止预热）")
+    else:
+        print("  后台瓦片预加载：已关闭")
     manager_stats = manager.cache_stats()
     if manager_stats.get("history"):
         history_stats = manager_stats["history"]

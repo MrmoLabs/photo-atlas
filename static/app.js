@@ -72,6 +72,12 @@
     basemapAttached: false,
     hasFittedResults: false,
     preserveNextView: false,
+    prefetchMode: "idle",
+    prefetchIdleTimer: null,
+    prefetchHeartbeat: null,
+    prefetchLastSent: 0,
+    cachePollTimer: null,
+    cacheLastTiles: null,
   };
 
   // =====================================================================
@@ -896,6 +902,195 @@
   });
 
   // =====================================================================
+  // Idle-aware background tile warming
+  // =====================================================================
+  const PREFETCH_IDLE_MS = 2500;
+  const PREFETCH_HEARTBEAT_MS = 1800;
+
+  function sendPrefetchActivity(mode) {
+    if (!state.token) return;
+    const center = map.getCenter();
+    const size = map.getSize();
+    const payload = {
+      state: document.hidden ? "hidden" : mode,
+      token: state.token,
+      center: [center.lat, center.lng],
+      zoom: map.getZoom(),
+      viewport: [Math.max(64, size.x), Math.max(64, size.y)],
+    };
+    state.prefetchLastSent = Date.now();
+    fetch("/api/prefetch/activity", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      keepalive: true,
+    }).catch(() => {});
+  }
+
+  function markPrefetchInteraction() {
+    window.clearTimeout(state.prefetchIdleTimer);
+    state.prefetchMode = "interacting";
+    const now = Date.now();
+    if (now - state.prefetchLastSent > 220) sendPrefetchActivity("interacting");
+    state.prefetchIdleTimer = window.setTimeout(() => {
+      state.prefetchMode = "idle";
+      sendPrefetchActivity("idle");
+      refreshCacheStatus();
+    }, PREFETCH_IDLE_MS);
+  }
+
+  function startPrefetchReporter() {
+    ["pointerdown", "wheel", "touchstart", "keydown"].forEach((type) => {
+      window.addEventListener(type, markPrefetchInteraction, { passive: true });
+    });
+    map.on("movestart zoomstart dragstart", markPrefetchInteraction);
+    document.addEventListener("visibilitychange", () => {
+      window.clearTimeout(state.prefetchIdleTimer);
+      if (document.hidden) {
+        state.prefetchMode = "hidden";
+        sendPrefetchActivity("hidden");
+      } else {
+        markPrefetchInteraction();
+        refreshCacheStatus();
+      }
+    });
+    state.prefetchHeartbeat = window.setInterval(() => {
+      if (!state.token) return;
+      if (document.hidden) {
+        sendPrefetchActivity("hidden");
+      } else if (state.prefetchMode === "idle" || Date.now() - state.prefetchLastSent >= PREFETCH_HEARTBEAT_MS) {
+        sendPrefetchActivity(state.prefetchMode === "idle" ? "idle" : "interacting");
+      }
+    }, PREFETCH_HEARTBEAT_MS);
+  }
+
+  // =====================================================================
+  // Map tile cache capacity notice, cleanup and expansion
+  // =====================================================================
+  function formatCacheBytes(bytes) {
+    if (bytes >= 1024 * 1024 * 1024) return (bytes / (1024 * 1024 * 1024)).toFixed(1) + " GB";
+    if (bytes >= 1024 * 1024) return (bytes / (1024 * 1024)).toFixed(1) + " MB";
+    if (bytes >= 1024) return Math.round(bytes / 1024) + " KB";
+    return Math.round(bytes || 0) + " B";
+  }
+
+  function setCacheNoticeMessage(text, isError) {
+    const msg = $("cache-notice-msg");
+    msg.hidden = !text;
+    msg.textContent = text || "";
+    msg.style.color = isError ? "#a43624" : "";
+  }
+
+  function setCacheActionsDisabled(disabled) {
+    ["cache-clear-prefetch", "cache-clear-all", "cache-expand-btn", "cache-expand-apply", "cache-expand-cancel"]
+      .forEach((id) => { $(id).disabled = disabled; });
+  }
+
+  function updateCacheNotice(tiles, prefetch) {
+    if (!tiles || typeof tiles.bytes !== "number") return;
+    state.cacheLastTiles = tiles;
+    const max = tiles.max_bytes || 0;
+    const used = tiles.bytes || 0;
+    const ratio = max > 0 ? Math.min(1, used / max) : 0;
+    const pressure = tiles.pressure || "ok";
+    const show = max > 0 && (pressure === "warning" || pressure === "full");
+    const notice = $("cache-notice");
+    notice.hidden = !show;
+    if (!show) {
+      $("cache-expand-form").hidden = true;
+      setCacheNoticeMessage("", false);
+      return;
+    }
+    const full = pressure === "full";
+    notice.classList.toggle("is-full", full);
+    const percent = Math.min(100, Math.round(ratio * 100));
+    $("cache-notice-title").textContent = full ? "地图缓存已满，新瓦片暂不保存" : "地图缓存即将已满";
+    $("cache-notice-text").textContent = full
+      ? "仍可正常浏览地图；清理或扩容后会恢复本地缓存。"
+      : "后台预热已暂停，剩余空间留给主动浏览；建议清理旧瓦片或扩容。";
+    $("cache-usage-fill").style.width = (ratio * 100).toFixed(1) + "%";
+    $("cache-usage-label").textContent = "已用 " + formatCacheBytes(used) + " / " + formatCacheBytes(max) + "（" + percent + "%）";
+    const prefetchBytes = tiles.prefetch_bytes || 0;
+    let rightLabel = prefetchBytes > 0 ? "其中预取 " + formatCacheBytes(prefetchBytes) : "";
+    if (!full && prefetch && prefetch.state === "capacity_high") rightLabel = "预取已暂停";
+    $("cache-prefetch-label").textContent = rightLabel;
+    $("cache-clear-prefetch").hidden = !(tiles.prefetch_entries > 0);
+  }
+
+  async function refreshCacheStatus() {
+    try {
+      const res = await fetch("/api/cache-stats", { cache: "no-store" });
+      if (!res.ok) return;
+      const data = await res.json();
+      updateCacheNotice(data.tiles, data.prefetch);
+    } catch (_err) {
+      /* Cache status is advisory; map browsing continues if it is unavailable. */
+    }
+  }
+
+  async function postCacheAction(url, payload) {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data.ok === false) throw new Error(data.error || ("HTTP " + res.status));
+    return data;
+  }
+
+  async function clearTileCache(scope) {
+    setCacheNoticeMessage("", false);
+    setCacheActionsDisabled(true);
+    try {
+      const data = await postCacheAction("/api/cache/clean", { scope: scope });
+      updateCacheNotice(data.tiles, data.prefetch);
+      const freed = formatCacheBytes(data.removed_bytes || 0);
+      showToast("已清理 " + (data.removed_entries || 0) + " 张地图瓦片，释放 " + freed);
+    } catch (err) {
+      setCacheNoticeMessage("清理失败：" + (err.message || "请稍后重试"), true);
+    } finally {
+      setCacheActionsDisabled(false);
+    }
+  }
+
+  $("cache-clear-prefetch").addEventListener("click", () => clearTileCache("prefetch"));
+  $("cache-clear-all").addEventListener("click", () => clearTileCache("all"));
+  $("cache-expand-btn").addEventListener("click", () => {
+    const form = $("cache-expand-form");
+    form.hidden = false;
+    const tiles = state.cacheLastTiles || {};
+    const currentMb = Math.max(1, Math.round((tiles.max_bytes || 0) / (1024 * 1024)));
+    const suggested = Math.min(1048576, Math.max(4096, Math.ceil(currentMb * 2 / 1024) * 1024));
+    $("cache-limit-input").value = String(suggested);
+    setCacheNoticeMessage("", false);
+    $("cache-limit-input").focus();
+    $("cache-limit-input").select();
+  });
+  $("cache-expand-cancel").addEventListener("click", () => {
+    $("cache-expand-form").hidden = true;
+  });
+  $("cache-expand-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const limitMb = Number($("cache-limit-input").value);
+    if (!Number.isFinite(limitMb) || limitMb < 1 || limitMb > 1048576) {
+      setCacheNoticeMessage("请输入 1–1048576 之间的上限（MB）", true);
+      return;
+    }
+    setCacheActionsDisabled(true);
+    try {
+      const data = await postCacheAction("/api/cache/tile-limit", { limit_mb: limitMb });
+      $("cache-expand-form").hidden = true;
+      updateCacheNotice(data.tiles, data.prefetch);
+      showToast("地图缓存上限已调整为 " + formatCacheBytes(data.tiles.max_bytes));
+    } catch (err) {
+      setCacheNoticeMessage("扩容失败：" + (err.message || "请稍后重试"), true);
+    } finally {
+      setCacheActionsDisabled(false);
+    }
+  });
+
+  // =====================================================================
   // Lightbox
   // =====================================================================
   function openLightbox(id) {
@@ -1473,6 +1668,9 @@
   // Boot
   // =====================================================================
   initLocationObserver();
+  startPrefetchReporter();
+  state.cachePollTimer = window.setInterval(refreshCacheStatus, 5000);
+  refreshCacheStatus();
   (async function init() {
     try {
       const res = await fetch("/api/status?ts=" + Date.now(), { cache: "no-store" });

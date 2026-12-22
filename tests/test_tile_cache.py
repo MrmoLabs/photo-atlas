@@ -37,13 +37,21 @@ class TileCacheTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="photo-map-tiles-")
         self.root = Path(self.tmp.name)
+        self._caches = []
 
     def tearDown(self):
+        for cache in reversed(self._caches):
+            cache.close()
         self.tmp.cleanup()
+
+    def new_cache(self, max_bytes, fetcher):
+        cache = photo_map.TileCache(self.root, max_bytes=max_bytes, fetcher=fetcher)
+        self._caches.append(cache)
+        return cache
 
     def test_miss_then_hit_and_persistent_disk_file(self):
         fetcher = FakeFetcher()
-        cache = photo_map.TileCache(self.root, max_bytes=1000, fetcher=fetcher)
+        cache = self.new_cache(1000, fetcher)
         data, ctype, state, etag = cache.get("streets", 1, 0, 0)
         self.assertEqual((len(data), ctype, state), (200, "image/png", "MISS"))
         self.assertTrue(etag.startswith('"tile-'))
@@ -55,28 +63,89 @@ class TileCacheTests(unittest.TestCase):
         stats = cache.stats()
         self.assertEqual((stats["entries"], stats["bytes"], stats["hits"], stats["misses"]), (1, 200, 1, 1))
 
-    def test_lru_eviction_and_reload_index(self):
+    def test_quota_never_evicts_existing_tiles_and_reports_full(self):
         fetcher = FakeFetcher()
-        cache = photo_map.TileCache(self.root, max_bytes=1000, fetcher=fetcher)
-        cache.get("streets", 1, 0, 0)                 # 200
-        for y in range(3):
-            cache.get("satellite", 2, 1, y)          # +900 => evicts streets
-        self.assertFalse((self.root / "streets/1/0/0.png").exists())
-        self.assertEqual(cache.stats()["bytes"], 900)
-        cache.get("satellite", 2, 1, 0)               # touch: y=1 becomes least recent
-        fetcher.sizes["streets"] = 260
-        cache.get("streets", 2, 1, 1)                 # +260 => evicts satellite y=1
-        self.assertFalse((self.root / "satellite/2/1/1.jpg").exists())
-        self.assertTrue((self.root / "satellite/2/1/0.jpg").exists())
-        self.assertEqual(cache.stats()["bytes"], 860)
-        reloaded = photo_map.TileCache(self.root, max_bytes=1000,
-                                       fetcher=lambda *args: self.fail("network must not be used"))
-        self.assertEqual((reloaded.stats()["entries"], reloaded.stats()["bytes"]), (3, 860))
-        self.assertEqual(reloaded.get("satellite", 2, 1, 0)[2], "HIT")
+        cache = self.new_cache(1000, fetcher)
+        cache.get("streets", 1, 0, 0)                 # 200 interactive
+        cache.get("satellite", 2, 1, 0)               # +300
+        cache.get("satellite", 2, 1, 1)               # +300 => 800 / 1000
+        data, _, state, _ = cache.get("satellite", 2, 1, 2)  # +300 would exceed hard limit
+        self.assertEqual(len(data), 300)
+        self.assertEqual(state, "MISS")               # tile still returned to the browser
+        stats = cache.stats()
+        self.assertEqual((stats["entries"], stats["bytes"], stats["skipped_writes"]), (3, 800, 1))
+        self.assertEqual(stats["pressure"], "prefetch_paused")
+        self.assertTrue((self.root / "streets/1/0/0.png").exists())
+        self.assertFalse((self.root / "satellite/2/1/2.jpg").exists())
+
+        cache.get("streets", 2, 1, 1)                 # +200 => exactly full
+        stats = cache.stats()
+        self.assertEqual((stats["entries"], stats["bytes"], stats["pressure"]), (4, 1000, "full"))
+        self.assertTrue((self.root / "streets/1/0/0.png").exists())  # oldest is not evicted
+        self.assertEqual(len(fetcher.calls), 5)
+
+        # Expanding makes room immediately; cached entries survive restart.
+        cache.set_limit(2000)
+        self.assertEqual(cache.stats()["pressure"], "ok")
+        self.assertEqual(cache.get("satellite", 2, 1, 2)[2], "MISS")
+        reloaded = self.new_cache(2000, lambda *args: self.fail("network must not be used"))
+        self.assertEqual((reloaded.stats()["entries"], reloaded.stats()["bytes"]), (5, 1300))
+        self.assertEqual(reloaded.get("satellite", 2, 1, 2)[2], "HIT")
+
+    def test_prefetch_high_water_promotion_and_source_persistence(self):
+        fetcher = FakeFetcher()
+        cache = self.new_cache(1000, fetcher)
+        self.assertEqual(cache.stats()["prefetch_high_water_bytes"], 800)
+        for x, y in [(0, 0), (1, 0), (2, 0), (3, 0)]:
+            _, _, state, _ = cache.get("streets", 2, x, y, source="prefetch")
+            self.assertEqual(state, "MISS")
+        stats = cache.stats()
+        self.assertEqual((stats["bytes"], stats["prefetch_bytes"], stats["prefetch_entries"]), (800, 800, 4))
+        self.assertEqual(stats["pressure"], "prefetch_paused")
+        self.assertFalse(cache.prefetch_allowed())
+        # Even if called, prefetch refuses to cross the high-water mark.
+        _, _, state, _ = cache.get("streets", 2, 0, 1, source="prefetch")
+        self.assertEqual(state, "SKIPPED")
+        self.assertEqual(cache.stats()["bytes"], 800)
+
+        # An interactive hit promotes the entry and protects its source tag.
+        _, _, state, _ = cache.get("streets", 2, 1, 0)
+        self.assertEqual(state, "HIT")
+        stats = cache.stats()
+        self.assertEqual((stats["promotions"], stats["prefetch_bytes"], stats["interactive_bytes"]), (1, 600, 200))
+        # Interactive browsing may use the remaining 20% while prefetch stays paused.
+        self.assertEqual(cache.get("streets", 2, 0, 1)[2], "MISS")
+        stats = cache.stats()
+        self.assertEqual((stats["bytes"], stats["interactive_bytes"], stats["prefetch_bytes"]), (1000, 400, 600))
+        self.assertEqual(stats["pressure"], "full")
+
+        reloaded = self.new_cache(1000, FakeFetcher())
+        rs = reloaded.stats()
+        self.assertEqual((rs["entries"], rs["bytes"], rs["prefetch_entries"], rs["interactive_bytes"]), (5, 1000, 3, 400))
+
+    def test_clear_scope_generation_and_recovery(self):
+        fetcher = FakeFetcher()
+        cache = self.new_cache(1000, fetcher)
+        cache.get("streets", 1, 0, 0)                         # interactive 200
+        cache.get("streets", 2, 0, 0, source="prefetch")     # prefetch 200
+        cache.get("streets", 2, 1, 0, source="prefetch")     # prefetch 200
+        result = cache.clear("prefetch")
+        self.assertEqual((result["removed_entries"], result["removed_bytes"]), (2, 400))
+        stats = cache.stats()
+        self.assertEqual((stats["entries"], stats["bytes"], stats["prefetch_entries"], stats["interactive_bytes"]),
+                         (1, 200, 0, 200))
+        self.assertEqual(cache.get("streets", 1, 0, 0)[2], "HIT")
+        self.assertEqual(cache.get("streets", 2, 0, 0, source="prefetch")[2], "MISS")
+        result = cache.clear("all")
+        self.assertEqual((result["removed_entries"], result["removed_bytes"]), (2, 400))
+        self.assertEqual((cache.stats()["entries"], cache.stats()["bytes"]), (0, 0))
+        self.assertEqual(cache.get("streets", 1, 0, 0)[2], "MISS")
+        with self.assertRaises(ValueError):
+            cache.clear("interactive")
 
     def test_coalesces_concurrent_requests_for_same_tile(self):
         fetcher = FakeFetcher(delay=0.12)
-        cache = photo_map.TileCache(self.root, max_bytes=10000, fetcher=fetcher)
+        cache = self.new_cache(10000, fetcher)
         states = []
         lock = threading.Lock()
 
@@ -94,7 +163,7 @@ class TileCacheTests(unittest.TestCase):
         self.assertEqual((states.count("MISS"), states.count("HIT")), (1, 9))
 
     def test_rejects_unknown_provider_and_invalid_coordinates(self):
-        cache = photo_map.TileCache(self.root, max_bytes=1000, fetcher=FakeFetcher())
+        cache = self.new_cache(1000, FakeFetcher())
         for args in [("evil", 1, 0, 0), ("streets", 19, 0, 0), ("streets", 1, 2, 0), ("streets", 1, 0, -1)]:
             with self.assertRaises(ValueError):
                 cache.get(*args)
@@ -104,7 +173,7 @@ class TileCacheTests(unittest.TestCase):
         def fail(*args):
             raise photo_map.TileFetchError("模拟上游失败")
 
-        cache = photo_map.TileCache(self.root, max_bytes=1000, fetcher=fail)
+        cache = self.new_cache(1000, fail)
         for _ in range(2):
             with self.assertRaises(photo_map.TileFetchError):
                 cache.get("streets", 1, 0, 0)
@@ -116,7 +185,7 @@ class TileCacheTests(unittest.TestCase):
         existing.parent.mkdir(parents=True)
         existing.write_bytes(b"old")
         fetcher = FakeFetcher()
-        cache = photo_map.TileCache(self.root, max_bytes=0, fetcher=fetcher)
+        cache = self.new_cache(0, fetcher)
         self.assertEqual(len(cache.get("streets", 1, 0, 0)[0]), 200)
         self.assertEqual(len(cache.get("streets", 1, 0, 0)[0]), 200)
         self.assertEqual(len(fetcher.calls), 2)
