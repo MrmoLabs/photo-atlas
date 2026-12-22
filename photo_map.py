@@ -2352,7 +2352,7 @@ def main(argv=None):
     parser.add_argument("--folder", "-f", dest="folder_opt", help="照片文件夹路径")
     parser.add_argument("--port", "-p", type=int, default=8765, help="本地端口，默认 8765")
     parser.add_argument("--no-browser", action="store_true", help="启动后不自动打开浏览器")
-    parser.add_argument("--ask-folder", action="store_true", help="启动时在终端询问照片文件夹路径（供启动脚本使用）")
+    parser.add_argument("--ask-folder", action="store_true", help="可选：启动时在终端询问照片文件夹路径（默认批处理与命令行都不询问）")
     parser.add_argument("--tile-cache-mb", type=float, default=None, metavar="MB",
                         help="本地底图瓦片缓存上限（MB），默认 2048（2 GB）；也可用环境变量 PHOTO_MAP_TILE_CACHE_MB")
     parser.add_argument("--no-tile-prefetch", action="store_true",

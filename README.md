@@ -67,7 +67,7 @@ Click **Stop scanning** while a scan is running. Photos already read stay in the
 
 ### Launch
 
-The easiest way is to double-click [启动照片地图.bat](启动照片地图.bat), paste or drag in a photo folder when prompted, or choose one directly in the web page.
+The easiest way is to double-click [启动照片地图.bat](启动照片地图.bat). It starts the local service and opens the web page directly—no path prompt. Use **Choose** (or paste a path) in the page to pick a photo folder. You can also drag a folder onto the launcher to open it immediately.
 
 From PowerShell:
 
