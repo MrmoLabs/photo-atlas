@@ -16,6 +16,7 @@ import math
 import mimetypes
 import os
 import re
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -57,6 +58,8 @@ warnings.filterwarnings("ignore", module=r"PIL(\..*)?")
 
 
 APP_NAME = "照片地图"
+DEFAULT_PORT = 18765
+PORT_FALLBACK_ATTEMPTS = 30
 IMAGE_EXTENSIONS = {
     ".jpg", ".jpeg", ".jpe", ".jfif", ".png", ".webp", ".heic", ".heif",
     ".tif", ".tiff", ".bmp", ".gif", ".avif",
@@ -1994,7 +1997,11 @@ class PhotoMapServer(ThreadingHTTPServer):
             prefetch_enabled = False
         self.prefetcher = TilePrefetcher(self.tile_cache, manager, enabled=prefetch_enabled,
                                          rate_interval=prefetcher_rate)
-        super().__init__(address, Handler)
+        try:
+            super().__init__(address, Handler)
+        except Exception:
+            self.tile_cache.close()
+            raise
         if start_prefetcher and prefetch_enabled:
             self.prefetcher.start()
 
@@ -2341,6 +2348,50 @@ class Handler(BaseHTTPRequestHandler):
 # Entry point
 # ---------------------------------------------------------------------------
 
+def _local_port_bindable(port, host="127.0.0.1"):
+    """Probe a loopback TCP port without keeping it bound."""
+    if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+        return False
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        probe.bind((host, port))
+        return True
+    except OSError:
+        return False
+    finally:
+        probe.close()
+
+
+def create_photo_map_server(manager, preferred_port=DEFAULT_PORT, **server_options):
+    """Bind the preferred port range, then let the OS choose a free port.
+
+    Windows may reserve whole ranges (WinError 10013) through excluded port
+    ranges or dynamic port reservations. Probing first avoids repeatedly
+    constructing the cache/server for ports the OS will never allow, and the
+    OS-assigned fallback keeps the launcher working even if all 30 are blocked.
+    """
+    start = max(1, int(preferred_port))
+    last_error = None
+    for port in range(start, min(65535, start + PORT_FALLBACK_ATTEMPTS - 1) + 1):
+        if not _local_port_bindable(port):
+            continue
+        try:
+            return PhotoMapServer(("127.0.0.1", port), manager, **server_options)
+        except OSError as exc:
+            last_error = exc
+    for _attempt in range(3):
+        try:
+            return PhotoMapServer(("127.0.0.1", 0), manager, **server_options)
+        except OSError as exc:
+            last_error = exc
+    detail = ("%s（系统错误 %s）" % (last_error, getattr(last_error, "winerror", ""))
+              if last_error else "没有可用端口")
+    raise OSError("找不到可用本地端口：首选 %d 及其后 %d 个端口均不可绑定，系统自动分配也失败：%s"
+                  % (start, PORT_FALLBACK_ATTEMPTS, detail))
+
+
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         try:
@@ -2350,7 +2401,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="照片地图：把带 EXIF GPS 的照片标注到本地网页地图")
     parser.add_argument("folder", nargs="?", help="照片文件夹路径（可省略，在网页中输入）")
     parser.add_argument("--folder", "-f", dest="folder_opt", help="照片文件夹路径")
-    parser.add_argument("--port", "-p", type=int, default=8765, help="本地端口，默认 8765")
+    parser.add_argument("--port", "-p", type=int, default=DEFAULT_PORT,
+                        help="首选本地端口，默认 %d；不可用（含被 Windows 保留）时自动改试后续端口，仍失败则由系统分配" % DEFAULT_PORT)
     parser.add_argument("--no-browser", action="store_true", help="启动后不自动打开浏览器")
     parser.add_argument("--ask-folder", action="store_true", help="可选：启动时在终端询问照片文件夹路径（默认批处理与命令行都不询问）")
     parser.add_argument("--tile-cache-mb", type=float, default=None, metavar="MB",
@@ -2392,24 +2444,21 @@ def main(argv=None):
             print("错误：%s" % exc, file=sys.stderr)
             return 2
 
-    port_start = max(1, args.port)
     tile_cache_bytes = None
     if args.tile_cache_mb is not None:
         tile_cache_bytes = int(max(0.0, args.tile_cache_mb) * 1024 * 1024)
-    httpd = None
-    for port in range(port_start, port_start + 30):
-        try:
-            httpd = PhotoMapServer(("127.0.0.1", port), manager, tile_cache_bytes=tile_cache_bytes,
-                                   prefetch_enabled=not args.no_tile_prefetch)
-            break
-        except OSError:
-            continue
-    if httpd is None:
-        print("错误：找不到可用端口（%d-%d）。" % (port_start, port_start + 29), file=sys.stderr)
+    try:
+        httpd = create_photo_map_server(manager, args.port, tile_cache_bytes=tile_cache_bytes,
+                                        prefetch_enabled=not args.no_tile_prefetch)
+    except OSError as exc:
+        print("错误：%s" % exc, file=sys.stderr)
         return 2
-    url = "http://127.0.0.1:%d/" % httpd.server_address[1]
+    actual_port = httpd.server_address[1]
+    url = "http://127.0.0.1:%d/" % actual_port
     print("=" * 56)
     print("  %s 已启动" % APP_NAME)
+    if actual_port != max(1, args.port):
+        print("  提示：首选端口 %d 被占用或被 Windows 系统保留，已自动改用 %d。" % (args.port, actual_port))
     print("  浏览器访问：%s" % url)
     print("  仅在本机运行，不会上传照片。按 Ctrl+C 结束。")
     cache_stats = httpd.tile_cache.stats()

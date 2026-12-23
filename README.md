@@ -79,7 +79,7 @@ cd photo-atlas
 python photo_map.py --folder "D:\Photos\Travel"
 
 # Do not open a browser automatically; choose a port
-python photo_map.py --folder "D:\Photos\Travel" --port 8765 --no-browser
+python photo_map.py --folder "D:\Photos\Travel" --port 18765 --no-browser
 ```
 
 Useful options:
@@ -87,7 +87,7 @@ Useful options:
 | Option | Purpose |
 |---|---|
 | `--folder` / `-f` | Photo folder to scan at startup |
-| `--port` / `-p` | Preferred port, default `8765`. If busy, the next available ports are tried automatically |
+| `--port` / `-p` | Preferred port, default `18765`. If busy or reserved by Windows, the next available ports are tried automatically, then an OS-assigned free port |
 | `--no-browser` | Do not open a browser automatically |
 | `--tile-cache-mb` | Disk-cache limit for basemap tiles, default `2048 MB` (2 GB); `0` disables disk caching. The value can also be changed from the web UI |
 | `--no-tile-prefetch` | Disable idle background tile warming; can also be set with `PHOTO_MAP_PREFETCH=0` |
@@ -140,7 +140,7 @@ On a local library with thousands of photos, building the history cache reduced 
 python -m unittest discover -s tests -p "test_*.py" -v
 ```
 
-The 24 current unit/integration tests cover basemap writes, no-eviction quotas, the 80% prefetch high-water mark, source promotion and persistence, scoped cleanup and expansion; idle/interaction/hidden pauses, staleness, new-scan cancellation, rate limiting and tile-plan prioritization; service APIs and saved settings; photo-history cache hits/invalidation, corrupt-database recovery and rendered-image caching; and persistent resolved-place caching plus the 2 GB render-cache default. Tests use synthetic or tiny in-memory tiles and require no internet access.
+The 27 current unit/integration tests cover basemap writes, no-eviction quotas, the 80% prefetch high-water mark, source promotion and persistence, scoped cleanup and expansion; idle/interaction/hidden pauses, staleness, new-scan cancellation, rate limiting and tile-plan prioritization; service APIs and saved settings; occupied/reserved port probing and OS-assigned fallback; photo-history cache hits/invalidation, corrupt-database recovery and rendered-image caching; and persistent resolved-place caching plus the 2 GB render-cache default. Tests use synthetic or tiny in-memory tiles and require no internet access.
 
 ## Project layout
 

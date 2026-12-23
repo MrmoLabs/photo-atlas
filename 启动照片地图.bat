@@ -4,5 +4,5 @@ cd /d "%~dp0"
 set "PY=C:\Program Files\Python312\python.exe"
 if not exist "%PY%" set "PY=python"
 if not "%~1"=="" set "PHOTO_MAP_FOLDER=%~1"
-"%PY%" "%~dp0photo_map.py" --port 8765
+"%PY%" "%~dp0photo_map.py"
 if errorlevel 1 pause
