@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import csv
 import hashlib
+import http.client
 import io
 import json
 import math
@@ -33,8 +34,10 @@ from datetime import datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import quote, unquote, urlencode, urlparse
+from urllib.parse import quote, unquote, urlparse
 
+from amap_sdk import AMapSDK
+from geodata import GeocodeError, ReverseGeocoder, normalize_place
 
 APP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = (APP_DIR / "static").resolve()
@@ -69,7 +72,10 @@ PREVIEW_MAX_SIDE = 2000
 IMAGE_CACHE_BYTES = 192 * 1024 * 1024
 SCAN_WORKERS = min(6, max(2, (os.cpu_count() or 4)))
 HISTORY_CACHE_VERSION = 1
-HISTORY_CACHE_FIELDS = ("status", "detail", "lat", "lon", "altitude", "date_taken", "camera")
+EXIF_READER_VERSION = 2  # upgrade individual rows lazily without discarding other albums
+HISTORY_CACHE_FIELDS = ("status", "detail", "lat", "lon", "altitude", "date_taken", "camera",
+                        "accuracy_m", "direction", "direction_ref", "datum", "gps_utc",
+                        "speed_kmh", "gps_warning", "time_source", "date_warning")
 HISTORY_CACHE_STATUSES = ("located", "no_gps", "invalid_gps")
 HISTORY_CACHE_BATCH = 256
 HISTORY_CACHE_MAX_ROWS = 200000
@@ -93,7 +99,7 @@ def _as_text(value):
 def _as_float(value):
     try:
         number = float(value)
-    except (TypeError, ValueError, ZeroDivisionError):
+    except (TypeError, ValueError, ZeroDivisionError, OverflowError):
         return None
     return number if math.isfinite(number) else None
 
@@ -114,26 +120,62 @@ def _gps_degrees(gps, value_key, ref_key):
         return None
     if not (0 <= minutes < 60 and 0 <= seconds < 60):
         return None
-    value = abs(degrees) + minutes / 60.0 + seconds / 3600.0
-    ref = (_as_text(gps.get(ref_key)) or "").upper()[:1]
-    if ref in ("S", "W") or (degrees < 0):
-        value = -value
-    return value
+    ref = (_as_text(gps.get(ref_key)) or "").upper()
+    allowed = ("N", "S") if value_key == 2 else ("E", "W")
+    if ref not in allowed or degrees < 0:
+        return None
+    value = degrees + minutes / 60.0 + seconds / 3600.0
+    return -value if ref in ("S", "W") else value
 
 
-def _parse_exif_datetime(exif_ifd, exif):
-    for raw in (
-        exif_ifd.get(36867),  # DateTimeOriginal
-        exif_ifd.get(36868),  # DateTimeDigitized
-        exif.get(306),        # DateTime (IFD0)
-    ):
-        text = _as_text(raw)
-        if not text:
+def _parse_exif_datetime(exif_ifd, exif, metadata=None):
+    for raw, source in ((exif_ifd.get(36867), "拍摄时间"), (exif_ifd.get(36868), "数字化时间"),
+                        (exif.get(306), "EXIF 修改时间")):
+        value = _as_text(raw)
+        if not value:
             continue
-        m = re.match(r"^(\d{4}):(\d{2}):(\d{2})[ T](\d{2}):(\d{2}):(\d{2})", text)
-        if m:
-            return "%s-%s-%s %s:%s:%s" % m.groups()
+        try:
+            if len(value) < 19:
+                raise ValueError("truncated EXIF date")
+            date = datetime.strptime(value[:19].replace("T", " "), "%Y:%m:%d %H:%M:%S")
+        except ValueError:
+            if metadata is not None:
+                metadata["date_warning"] = source + "无效"
+            continue
+        if metadata is not None:
+            metadata["time_source"] = source
+        return date.isoformat(sep=" ")
     return None
+
+
+def _gps_details(gps):
+    fields = {}
+    error = _as_float(gps.get(31))
+    if error is not None and 0 < error <= 100000:
+        fields["accuracy_m"] = error
+    direction = _as_float(gps.get(17))
+    if direction is not None and 0 <= direction < 360:
+        fields["direction"] = direction
+        ref = (_as_text(gps.get(16)) or "").upper()
+        fields["direction_ref"] = ref if ref in ("T", "M") else "?"
+    datum = _as_text(gps.get(18))
+    if datum:
+        fields["datum"] = datum[:64]
+        if re.sub("[^A-Z0-9]", "", datum.upper()) not in ("WGS84", "WGS1984"):
+            fields["gps_warning"] = "坐标基准非 WGS-84，点位可能有偏差"
+    speed = _as_float(gps.get(13))
+    factor = {"K": 1, "M": 1.609344, "N": 1.852}.get((_as_text(gps.get(12)) or "").upper())
+    if factor and speed is not None and 0 <= speed <= 10000:
+        fields["speed_kmh"] = round(speed * factor, 2)
+    try:
+        h, m, sec = map(float, gps.get(7, ()))
+        date = datetime.strptime(_as_text(gps.get(29)), "%Y:%m:%d")
+        if h.is_integer() and m.is_integer() and 0 <= sec < 60:
+            stamp = date.replace(hour=int(h), minute=int(m), second=int(sec))
+            fields["gps_utc"] = stamp.isoformat(sep=" ") + " UTC"
+    except (ValueError, TypeError, OverflowError, ZeroDivisionError):
+        pass
+    return fields
 
 
 def inspect_image(path: Path, root: Path, history_cache=None):
@@ -181,7 +223,7 @@ def inspect_image(path: Path, root: Path, history_cache=None):
                 exif_ifd = exif.get_ifd(ExifTags.IFD.Exif) if exif else {}
             except Exception:
                 exif_ifd = {}
-            base["date_taken"] = _parse_exif_datetime(exif_ifd, exif)
+            base["date_taken"] = _parse_exif_datetime(exif_ifd, exif, base)
             make = _as_text(exif.get(271)) if exif else None
             model = _as_text(exif.get(272)) if exif else None
             camera = " ".join(x for x in (make, model) if x)
@@ -200,6 +242,12 @@ def inspect_image(path: Path, root: Path, history_cache=None):
 
     if not gps:
         return remember({"status": "no_gps", "detail": "图片没有 GPS 元数据"})
+    if 2 in gps and 4 in gps and (
+            (_as_text(gps.get(1)) or "").upper() not in ("N", "S") or
+            (_as_text(gps.get(3)) or "").upper() not in ("E", "W")):
+        return remember({"status": "invalid_gps", "detail": "经纬度方向缺失或错误，无法确定半球"})
+    if (_as_text(gps.get(9)) or "").upper() == "V":
+        return remember({"status": "invalid_gps", "detail": "设备标记 GPS 定位无效"})
     lat = _gps_degrees(gps, 2, 1)
     lon = _gps_degrees(gps, 4, 3)
     if lat is None or lon is None:
@@ -209,6 +257,7 @@ def inspect_image(path: Path, root: Path, history_cache=None):
     if abs(lat) < 1e-9 and abs(lon) < 1e-9:
         return remember({"status": "invalid_gps", "detail": "GPS 坐标为 (0, 0)，通常是无效占位值"})
 
+    base.update(_gps_details(gps))
     altitude = None
     alt_raw = gps.get(6)
     if alt_raw is not None:
@@ -306,7 +355,8 @@ class PhotoHistoryCache:
 
     @staticmethod
     def _valid_payload(status, payload):
-        if not isinstance(payload, dict) or payload.get("status") != status:
+        if (not isinstance(payload, dict) or payload.get("status") != status
+                or payload.get("reader_version") != EXIF_READER_VERSION):
             return False
         if status == "located":
             lat, lon = payload.get("lat"), payload.get("lon")
@@ -355,6 +405,7 @@ class PhotoHistoryCache:
         if status not in HISTORY_CACHE_STATUSES:
             return
         payload = {key: record[key] for key in HISTORY_CACHE_FIELDS if record.get(key) is not None}
+        payload["reader_version"] = EXIF_READER_VERSION
         try:
             encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
         except (TypeError, ValueError):
@@ -878,7 +929,7 @@ class ScanManager:
         with self._lock:
             return self._abs_by_id[item_id], item["name"]
 
-    def export_csv(self, token=None) -> bytes:
+    def export_csv(self, token=None, geocoder=None) -> bytes:
         with self._lock:
             if token is not None and token != self._token:
                 raise KeyError("扫描结果已过期，请重新扫描")
@@ -888,17 +939,25 @@ class ScanManager:
             others = list(self._unlocated)
         buf = io.StringIO(newline="")
         writer = csv.writer(buf)
+        extra = ["time_source", "date_warning", "datum", "gps_warning", "accuracy_m",
+                 "direction", "direction_ref", "speed_kmh", "gps_utc"]
+        address = ["provider", "display", "township", "street", "house", "neighborhood", "building", "business"]
         writer.writerow(["name", "relative_path", "status", "latitude", "longitude",
-                         "altitude_m", "date_taken", "camera", "file_modified", "size_bytes", "detail"])
-        for r in located:
-            writer.writerow([r["name"], r["rel"], "located", "%.8f" % r["lat"], "%.8f" % r["lon"],
-                             "" if r.get("altitude") is None else r["altitude"],
-                             r.get("date_taken") or "", r.get("camera") or "",
-                             r.get("file_modified") or "", r.get("size") or "", ""])
-        for r in sorted(others, key=lambda x: (x.get("rel", "").casefold(), x.get("rel", ""))):
-            writer.writerow([r.get("name", ""), r.get("rel", ""), r.get("status", "error"), "", "", "", "",
-                             r.get("camera") or "", r.get("file_modified") or "", r.get("size") or "",
-                             r.get("detail") or ""])
+                         "altitude_m", "date_taken", "camera", "file_modified", "size_bytes", "detail"]
+                        + extra + address + ["nearby_pois"])
+        for r in located + sorted(others, key=lambda x: x.get("rel", "").casefold()):
+            place = {}
+            if geocoder and r.get("status") == "located" and not r.get("gps_warning"):
+                place = geocoder.cached(r["lat"], r["lon"]) or {}
+            nearby = " / ".join(p["name"] + (" (%s m)" % p["distance_m"] if p.get("distance_m") is not None else "")
+                                for p in place.get("pois", []))
+            row = [r.get("name"), r.get("rel"), r.get("status", "error"),
+                   "%.8f" % r["lat"] if "lat" in r else "", "%.8f" % r["lon"] if "lon" in r else "",
+                   r.get("altitude"), r.get("date_taken"), r.get("camera"), r.get("file_modified"),
+                   r.get("size"), r.get("detail")]
+            row += [r.get(k) for k in extra] + [place.get(k) for k in address] + [nearby]
+            writer.writerow(["'" + v if isinstance(v, str) and v.lstrip().startswith(("=", "+", "-", "@"))
+                             else v for v in row])
         return ("\ufeff" + buf.getvalue()).encode("utf-8")
 
 
@@ -997,10 +1056,6 @@ class FolderPicker:
             self._lock.release()
 
 
-class GeocodeError(RuntimeError):
-    """Reverse geocoding is temporarily unavailable."""
-
-
 def reveal_in_file_manager(file_path):
     """Open the photo's folder in Explorer and select the original file."""
     path = os.path.normpath(os.path.abspath(str(file_path)))
@@ -1010,206 +1065,6 @@ def reveal_in_file_manager(file_path):
         subprocess.Popen(["open", "-R", path])
     else:
         subprocess.Popen(["xdg-open", os.path.dirname(path)])
-
-
-def _clean_text(value):
-    if value is None:
-        return ""
-    return re.sub(r"\s+", " ", str(value)).strip()
-
-
-def normalize_place(payload):
-    """Reduce BigDataCloud's response to 国 / 省 / 市 / 区 and a tidy label."""
-    cc = _clean_text(payload.get("countryCode")).upper()
-    country = _clean_text(payload.get("countryName"))
-    province = _clean_text(payload.get("principalSubdivision"))
-    city = _clean_text(payload.get("city"))
-    district = _clean_text(payload.get("locality"))
-
-    if cc == "CN" or country in ("中华人民共和国", "中国"):
-        country = "中国"
-    if cc == "HK":
-        country = "中国"
-        province = province or "香港特别行政区"
-        city = city or "香港"
-    elif cc == "MO":
-        country = "中国"
-        province = province or "澳门特别行政区"
-        city = city or "澳门"
-
-    if cc in ("HK", "MO"):
-        # 港澳没有“省/市”的常规层级，展示时跳过重复的城市名。
-        display_parts = [country, province, district]
-    else:
-        display_parts = []
-        for part in (country, province, city, district):
-            if part and part not in display_parts:
-                display_parts.append(part)
-    display_parts = [part for part in display_parts if part]
-    if not display_parts:
-        raise GeocodeError("没有解析到行政区信息")
-    return {
-        "country": country,
-        "province": province,
-        "city": city,
-        "district": district,
-        "display": " · ".join(display_parts),
-        "country_code": cc,
-        "provider": "BigDataCloud",
-    }
-
-
-class ReverseGeocoder:
-    """Offline-friendly cached reverse geocoder (BigDataCloud, no API key).
-
-    Results are cached in memory and on disk by ~11 m coordinate cells.
-    Only coordinates (never photos or EXIF) are sent to the service.
-    """
-
-    ENDPOINT = "https://api.bigdatacloud.net/data/reverse-geocode-client"
-    MIN_INTERVAL = 0.2
-
-    def __init__(self, cache_path=None):
-        self._cache_path = Path(cache_path) if cache_path else (APP_DIR / "cache" / "geocode-cache.json")
-        self._lock = threading.RLock()
-        self._hits = 0
-        self._misses = 0
-        self._writes = 0
-        self._errors = 0
-        self._inflight_lock = threading.Lock()
-        self._inflight = {}
-        self._gate = threading.Semaphore(2)
-        self._pace_lock = threading.Lock()
-        self._next_slot = 0.0
-        self._places = {}
-        self._load_cache()
-
-    def _load_cache(self):
-        try:
-            raw = json.loads(self._cache_path.read_text(encoding="utf-8"))
-            if isinstance(raw, dict) and isinstance(raw.get("places"), dict):
-                for key, value in raw["places"].items():
-                    if isinstance(value, dict) and value.get("display"):
-                        self._places[key] = value
-        except FileNotFoundError:
-            pass
-        except (OSError, ValueError):
-            self._errors += 1
-
-    def _save_cache_locked(self):
-        try:
-            self._cache_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self._cache_path.with_name(self._cache_path.name + ".tmp")
-            tmp.write_text(json.dumps({"version": 1, "places": self._places}, ensure_ascii=False, indent=1),
-                           encoding="utf-8")
-            os.replace(tmp, self._cache_path)
-            return True
-        except OSError:
-            self._errors += 1
-            return False  # read-only installs still work with the in-memory cache
-
-    @staticmethod
-    def cache_key(lat, lon):
-        return "%.4f,%.4f" % (round(float(lat), 4), round(float(lon), 4))
-
-    def _pace(self):
-        with self._pace_lock:
-            now = time.monotonic()
-            slot = max(now, self._next_slot)
-            self._next_slot = slot + self.MIN_INTERVAL
-        delay = slot - time.monotonic()
-        if delay > 0:
-            time.sleep(delay)
-
-    def _download(self, lat, lon):
-        query = urlencode({
-            "latitude": "%.6f" % lat, "longitude": "%.6f" % lon,
-            "localityLanguage": "zh-Hans",
-        })
-        request = urllib.request.Request(
-            self.ENDPOINT + "?" + query,
-            headers={"User-Agent": "PhotoAtlasLocal/1.1 (local personal photo map)",
-                     "Accept": "application/json"},
-        )
-        last_error = None
-        for attempt in range(2):
-            with self._gate:
-                self._pace()
-                try:
-                    with urllib.request.urlopen(request, timeout=8) as response:
-                        payload = json.loads(response.read().decode("utf-8", "replace"))
-                    if not isinstance(payload, dict):
-                        raise GeocodeError("地区解析服务返回了无法识别的数据")
-                    return normalize_place(payload)
-                except urllib.error.HTTPError as exc:
-                    last_error = exc
-                    if exc.code not in (429, 500, 502, 503, 504):
-                        break
-                except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
-                    last_error = exc
-                if attempt == 0:
-                    time.sleep(0.6)
-        raise GeocodeError("地区解析服务暂时不可用（%s）" % (type(last_error).__name__ if last_error else "unknown"))
-
-    def lookup(self, lat, lon):
-        key = self.cache_key(lat, lon)
-        with self._lock:
-            cached = self._places.get(key)
-            if cached:
-                self._hits += 1
-                return dict(cached)
-        with self._inflight_lock:
-            event = self._inflight.get(key)
-            leader = event is None
-            if leader:
-                event = threading.Event()
-                self._inflight[key] = event
-        if not leader:
-            event.wait(timeout=20)
-            with self._lock:
-                cached = self._places.get(key)
-            if cached:
-                with self._lock:
-                    self._hits += 1
-                return dict(cached)
-            raise GeocodeError("地区解析服务暂时不可用，请稍后重试")
-        try:
-            place = self._download(float(lat), float(lon))
-        except Exception:
-            with self._lock:
-                self._misses += 1
-                self._errors += 1
-            raise
-        try:
-            place["fetched_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
-            with self._lock:
-                self._places[key] = place
-                self._misses += 1
-                if self._save_cache_locked():
-                    self._writes += 1
-            return dict(place)
-        finally:
-            with self._inflight_lock:
-                self._inflight.pop(key, None)
-            event.set()
-
-    def stats(self):
-        with self._lock:
-            try:
-                size_bytes = self._cache_path.stat().st_size
-            except OSError:
-                size_bytes = 0
-            return {
-                "ok": True,
-                "kind": "reverse-geocode",
-                "path": str(self._cache_path),
-                "entries": len(self._places),
-                "bytes": size_bytes,
-                "hits": self._hits,
-                "misses": self._misses,
-                "writes": self._writes,
-                "errors": self._errors,
-            }
 
 
 class TileFetchError(RuntimeError):
@@ -1222,6 +1077,14 @@ TILE_PROVIDERS = {
         "ext": "png",
         "content_type": "image/png",
         "max_zoom": 18,
+    },
+    "labels": {
+        "url": "https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}",
+        "ext": "png", "content_type": "image/png", "max_zoom": 18,
+    },
+    "roads": {
+        "url": "https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Transportation/MapServer/tile/{z}/{y}/{x}",
+        "ext": "png", "content_type": "image/png", "max_zoom": 18,
     },
     "satellite": {
         "url": "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
@@ -1253,6 +1116,8 @@ class TileCache:
         self._inflight_lock = threading.Lock()
         self._inflight = {}
         self._gate = threading.Semaphore(6)
+        self._esri_idle = []
+        self._esri_closed = False
         self._entries = OrderedDict()  # (provider, z, x, y) -> bytes
         self._sources = {}             # (provider, z, x, y) -> interactive | prefetch
         self._total = 0
@@ -1469,6 +1334,42 @@ class TileCache:
             self._persist_tile_locked(key, size, source)
             return True
 
+    def _read_tile_response(self, request):
+        """Reuse TLS across Esri imagery, roads and labels. Keep urllib for proxies and redirects."""
+        limit = 8 * 1024 * 1024
+        conn = None
+        if request.host == "server.arcgisonline.com" and not urllib.request.getproxies().get("https"):
+            with self._lock:
+                if self._esri_idle:
+                    last_used, conn = self._esri_idle.pop()
+                    if time.monotonic() - last_used > 15:
+                        conn.close()
+                        conn = None
+            conn = conn or http.client.HTTPSConnection(request.host, timeout=10)
+            try:
+                conn.request("GET", request.selector, headers=dict(request.header_items()))
+                with conn.getresponse() as response:
+                    if response.status == 200:
+                        ctype = response.headers.get_content_type().lower()
+                        data = response.read(limit + 1)
+                        if len(data) <= limit and not response.will_close and conn.sock is not None:
+                            with self._lock:
+                                if not self._esri_closed:
+                                    self._esri_idle.append((time.monotonic(), conn))
+                                    conn = None
+                        return ctype, data
+                    if not 300 <= response.status < 400:
+                        raise urllib.error.HTTPError(request.full_url, response.status, response.reason,
+                                                     response.headers, None)
+            except (http.client.RemoteDisconnected, BrokenPipeError, ConnectionResetError):
+                # A previously idle connection may have been closed upstream.
+                pass
+            finally:
+                if conn is not None:
+                    conn.close()
+        with urllib.request.urlopen(request, timeout=15) as response:
+            return response.headers.get_content_type().lower(), response.read(limit + 1)
+
     def _download_tile(self, provider, z, x, y):
         cfg = TILE_PROVIDERS[provider]
         url = cfg["url"].format(z=z, x=x, y=y)
@@ -1480,9 +1381,7 @@ class TileCache:
         for attempt in range(2):
             try:
                 with self._gate:
-                    with urllib.request.urlopen(request, timeout=15) as response:
-                        content_type = (response.headers.get_content_type() or "").lower()
-                        data = response.read(8 * 1024 * 1024 + 1)
+                    content_type, data = self._read_tile_response(request)
                 if data and len(data) <= 8 * 1024 * 1024 and content_type.startswith("image/"):
                     return data
                 last_error = "底图服务返回了无效的瓦片数据"
@@ -1490,7 +1389,7 @@ class TileCache:
                 last_error = "底图服务返回 HTTP %d" % exc.code
                 if exc.code not in (429, 500, 502, 503, 504):
                     break
-            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
                 last_error = "无法连接底图服务（%s）" % type(exc).__name__
             if attempt == 0:
                 time.sleep(0.4)
@@ -1658,6 +1557,10 @@ class TileCache:
 
     def close(self):
         with self._lock:
+            self._esri_closed = True
+            for _, connection in self._esri_idle:
+                connection.close()
+            self._esri_idle.clear()
             if self._conn is not None:
                 try:
                     self._conn.close()
@@ -1970,10 +1873,11 @@ class PhotoMapServer(ThreadingHTTPServer):
 
     def __init__(self, address, manager, tile_cache_dir=None, tile_cache_bytes=None,
                  prefetch_enabled=True, prefetcher_rate=None, settings_path=None,
-                 start_prefetcher=True):
+                 start_prefetcher=True, geocoder=None):
         self.manager = manager
         self.folder_picker = FolderPicker()
-        self.geocoder = ReverseGeocoder()
+        self.geocoder = geocoder or ReverseGeocoder()
+        self.amap_sdk = AMapSDK()
         self._settings_lock = threading.Lock()
         self.settings_path = Path(settings_path) if settings_path else (APP_DIR / "cache" / "cache-settings.json")
         if tile_cache_bytes is None:
@@ -2033,6 +1937,7 @@ class PhotoMapServer(ThreadingHTTPServer):
 
     def server_close(self):
         try:
+            self.amap_sdk.configure()
             self.prefetcher.stop()
         finally:
             self.tile_cache.close()
@@ -2114,7 +2019,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._file(target)
                 return
             if path == "/api/status":
-                self._json(HTTPStatus.OK, self.manager.status())
+                geo = self.server.geocoder
+                self._json(HTTPStatus.OK, dict(self.manager.status(), services=dict(geo.services(), amap_js=self.server.amap_sdk.configured)))
                 return
             if path == "/api/tile-stats":
                 self._json(HTTPStatus.OK, self.server.tile_cache.stats())
@@ -2156,6 +2062,15 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/result":
                 try:
                     payload = self.manager.result(None)
+                    geo = self.server.geocoder
+                    payload["services"] = dict(geo.services(), amap_js=self.server.amap_sdk.configured)
+                    places = {}
+                    for item in payload["items"]:
+                        if not item.get("gps_warning"):
+                            place = geo.cached(item["lat"], item["lon"])
+                            if place:
+                                places[item["id"]] = place
+                    payload["places"] = places
                 except RuntimeError as exc:
                     self._error(HTTPStatus.CONFLICT, str(exc))
                 else:
@@ -2163,7 +2078,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/api/export.csv":
                 try:
-                    data = self.manager.export_csv(None)
+                    data = self.manager.export_csv(None, self.server.geocoder)
                 except RuntimeError as exc:
                     self._error(HTTPStatus.CONFLICT, str(exc))
                 else:
@@ -2179,7 +2094,14 @@ class Handler(BaseHTTPRequestHandler):
                 token, item_id = int(m.group(1)), int(m.group(2))
                 try:
                     item = self.manager._item(token, item_id)
-                    place = self.server.geocoder.lookup(item["lat"], item["lon"])
+                    if item.get("gps_warning"):
+                        raise GeocodeError(item["gps_warning"])
+                    geo = self.server.geocoder
+                    place = geo.cached(item["lat"], item["lon"])
+                    if place is None:
+                        if self.headers.get("X-Photo-Atlas") != "1":
+                            raise GeocodeError("请在照片地图中查询")
+                        place = dict(geo.lookup(item["lat"], item["lon"]), source="bdc")
                 except KeyError as exc:
                     self._error(HTTPStatus.NOT_FOUND, str(exc.args[0]) if exc.args else "找不到照片")
                 except GeocodeError as exc:
@@ -2239,10 +2161,73 @@ class Handler(BaseHTTPRequestHandler):
                     break
                 self.wfile.write(chunk)
 
+    def _geo_post(self, path, payload):
+        origin = self.headers.get("Origin", "")
+        if (self.headers.get("X-Photo-Atlas") != "1" or
+                origin not in ("http://127.0.0.1:%s" % self.server.server_port,
+                               "http://localhost:%s" % self.server.server_port)):
+            self._error(HTTPStatus.FORBIDDEN, "请在本机照片地图中操作")
+            return
+        geo = self.server.geocoder
+        if path == "/api/geo/js-config":
+            try:
+                self.server.amap_sdk.configure(payload.get("key"), payload.get("code"))
+            except ValueError as exc:
+                self._error(HTTPStatus.BAD_REQUEST, str(exc))
+                return
+            self._json(HTTPStatus.OK, {"amap_js": self.server.amap_sdk.configured})
+            return
+        if path == "/api/geo/interactive":
+            url = self.server.amap_sdk.frame_url(self.server.server_port)
+            if not url:
+                self._error(HTTPStatus.BAD_REQUEST, "请先配置高德 JS API Key 和安全密钥")
+                return
+            self._json(HTTPStatus.OK, {"url": url})
+            return
+        if path == "/api/geo/config":
+            key = payload.get("key")
+            if not isinstance(key, str) or not re.fullmatch("[A-Za-z0-9_-]{8,128}|", key):
+                self._error(HTTPStatus.BAD_REQUEST, "请检查高德 Web 服务 Key 格式")
+                return
+            geo.set_amap_key(key)
+            self._json(HTTPStatus.OK, {"amap": bool(key)})
+            return
+        token, item_id = payload.get("token"), payload.get("id")
+        if type(token) is not int or type(item_id) is not int:
+            self._error(HTTPStatus.BAD_REQUEST, "照片编号无效")
+            return
+        try:
+            item = self.manager._item(token, item_id)
+            if item.get("gps_warning"):
+                raise GeocodeError(item["gps_warning"])
+            lat, lon = item["lat"], item["lon"]
+            if path == "/api/geo/map":
+                zoom = payload.get("zoom", 17)
+                if type(zoom) is not int:
+                    raise GeocodeError("缩放级别无效")
+                view = [payload.get(k, default) for k, default in (("dx", 0), ("dy", 0),
+                                                                   ("width", 880), ("height", 560))]
+                if any(type(n) is not int for n in view) or not all(128 <= n <= 1024 for n in view[2:]):
+                    raise GeocodeError("无效的高德地图视野")
+                data = geo.amap_map(lat, lon, zoom, *view)
+                mime = "image/png" if data.startswith(b"\x89PNG") else "image/jpeg"
+                self._headers(HTTPStatus.OK, mime, len(data), {"Cache-Control": "no-store"})
+                self.wfile.write(data)
+                return
+            source = payload.get("source")
+            if source not in ("amap", "photon", "bdc"):
+                raise GeocodeError("无效的地点来源")
+            place = geo.lookup(lat, lon, source)
+            self._json(HTTPStatus.OK, dict(place, source=source))
+        except KeyError:
+            self._error(HTTPStatus.NOT_FOUND, "找不到这张照片")
+        except GeocodeError as exc:
+            self._error(HTTPStatus.SERVICE_UNAVAILABLE, str(exc))
+
     def do_POST(self):
         try:
             path = urlparse(self.path).path
-            if path not in ("/api/scan", "/api/pick-folder", "/api/cancel", "/api/reveal",
+            if path not in ("/api/geo/interactive", "/api/geo/js-config", "/api/geo/config", "/api/geo/map", "/api/geo/query", "/api/scan", "/api/pick-folder", "/api/cancel", "/api/reveal",
                             "/api/prefetch/activity", "/api/cache/clean", "/api/cache/tile-limit"):
                 self._error(HTTPStatus.NOT_FOUND, "接口不存在")
                 return
@@ -2260,6 +2245,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if not isinstance(payload, dict):
                 self._error(HTTPStatus.BAD_REQUEST, "请求格式无效")
+                return
+            if path.startswith("/api/geo/"):
+                self._geo_post(path, payload)
                 return
             if path == "/api/cancel":
                 token = payload.get("token")

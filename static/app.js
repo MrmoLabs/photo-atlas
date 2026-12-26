@@ -4,6 +4,9 @@
 
   const $ = (id) => document.getElementById(id);
 
+  const sdk = { active: false, frame: null, ready: false, loaded: false, revision: 0,
+    request: 0, center: null, locations: new Map(), groups: [] };
+
   const PIN_SVG = [
     '<svg viewBox="0 0 38 47" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">',
     '<path d="M19 1.6C10 1.6 2.7 8.6 2.7 17.6c0 5.3 2.5 10.6 6.3 15.6C13 38.8 19 45.2 19 45.2s6-6.4 10-12c3.8-5 6.3-10.3 6.3-15.6 0-9-7.3-16-16.3-16Z" fill="currentColor" stroke="#fff" stroke-width="2.4" stroke-linejoin="round"/>',
@@ -58,6 +61,9 @@
     submitting: false,
     basemap: "streets",
     tileErrors: 0,
+    displayedMode: "streets",
+    failedBase: null,
+    referenceError: false,
     sidebarCollapsed: false,
     reportFilter: "all",
     lbList: [],
@@ -106,36 +112,90 @@
     satellite: L.tileLayer("/tiles/satellite/{z}/{x}/{y}", {
       minZoom: 2,
       maxZoom: 19,
-      updateWhenIdle: true,
+      updateWhenIdle: false,
+      updateInterval: 160,
       updateWhenZooming: false,
       keepBuffer: 4,
       attribution: "Tiles &copy; Esri &mdash; Source: Esri, Maxar, Earthstar Geographics, and the GIS User Community",
     }),
   };
+  const references = ["roads", "labels"].map((provider, i) =>
+    L.tileLayer("/tiles/" + provider + "/{z}/{x}/{y}", {
+      minZoom: 2, maxZoom: 19, maxNativeZoom: 17, zIndex: 3 + i, updateWhenIdle: true, updateWhenZooming: false, keepBuffer: 3,
+      attribution: "Esri, HERE, Garmin, OpenStreetMap contributors",
+    }));
+  // Keep the last complete map under the incoming layer until its visible tiles settle.
   let currentBase = baseLayers.streets;
+  let pendingBase = null;
+  let retireTimer = 0;
+  const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
 
-  function attachBasemap() {
-    if (!state.basemapAttached) {
-      currentBase.addTo(map);
-      state.basemapAttached = true;
+  function syncReferences() {
+    state.displayedMode = state.basemap;
+    const hybrid = state.basemap === "hybrid" && currentBase === baseLayers.satellite;
+    for (const layer of references) {
+      if (hybrid) layer.addTo(map);
+      else layer.remove();
     }
   }
 
-  Object.values(baseLayers).forEach((layer) => {
+  references.forEach(layer => {
+    layer.on("tileloadstart", ({tile}) => { tile.fetchPriority = "low"; });
+    layer.on("tileerror", () => {
+      if (state.basemap === "hybrid" && !state.referenceError) {
+        state.referenceError = true;
+        showToast("部分道路或地名未加载，可切换到标准地图查看", "error");
+      }
+    });
+  });
+
+  function attachBasemap() {
+    if (state.basemapAttached) return;
+    state.basemapAttached = true;
+    currentBase = baseLayers[state.basemap === "streets" ? "streets" : "satellite"];
+    currentBase.addTo(map);
+    syncReferences();
+  }
+
+  function finishBaseSwitch(layer) {
+    if (layer !== pendingBase) return;
+    const old = currentBase;
+    pendingBase = null;
+    $("basemap-switch").removeAttribute("aria-busy");
+    // A failed base must not leave a patchwork of streets and satellite imagery.
+    if (state.tileErrors) {
+      layer.remove();
+      state.failedBase = state.basemap;
+      state.basemap = state.displayedMode;
+      syncReferences();
+      if (!streetItem && !sdk.active) markBasemap(state.basemap);
+      $("tile-warning").hidden = false;
+      return;
+    }
+    currentBase = layer;
+    layer.getContainer().classList.remove("map-incoming");
+    syncReferences();
+    retireTimer = window.setTimeout(() => {
+      if (old !== currentBase && old !== pendingBase) old.remove();
+    }, reduceMotion.matches ? 0 : 240);
+  }
+
+  Object.values(baseLayers).forEach(layer => {
     layer.on("loading", () => {
-      if (layer !== currentBase) return;
+      if (layer !== (pendingBase || currentBase)) return;
       state.tileErrors = 0;
+      state.failedBase = null;
       $("tile-warning").hidden = true;
     });
     layer.on("tileerror", () => {
-      if (layer !== currentBase) return;
+      if (layer !== (pendingBase || currentBase)) return;
       state.tileErrors += 1;
-      if (state.tileErrors >= 3) $("tile-warning").hidden = false;
+      if (!pendingBase && state.tileErrors >= 3) $("tile-warning").hidden = false;
     });
-    layer.on("load", () => {
-      if (layer !== currentBase) return;
-      if (state.tileErrors === 0) $("tile-warning").hidden = true;
-    });
+    // Leaflet still reads layer._map after firing load. Roll back only after that call returns.
+    layer.on("load", () => queueMicrotask(() => {
+      if (!layer.isLoading()) finishBaseSwitch(layer);
+    }));
   });
 
   L.control.zoom({ position: "bottomright" }).addTo(map);
@@ -283,11 +343,11 @@
   }
 
   function refreshMapCenter() {
-    const c = map.getCenter();
+    const c = sdk.center || map.getCenter();
     const lng = ((c.lng + 180) % 360 + 360) % 360 - 180;
     state.mapCenter = { lat: c.lat, lng: lng };
     const label = $("sort-center-text");
-    if (label) label.textContent = "中心 " + formatCenter(c.lat, lng);
+    if (label) label.textContent = (sdk.center ? "高德中心 " : "中心 ") + formatCenter(c.lat, lng);
     return state.mapCenter;
   }
 
@@ -295,7 +355,8 @@
     const center = refreshMapCenter();
     const distances = new Map();
     items.forEach((item) => {
-      distances.set(item.id, haversineKm(center.lat, center.lng, item.lat, item.lon));
+      const xy = sdk.center ? sdk.locations.get(item.id) : [item.lon, item.lat];
+      distances.set(item.id, xy ? haversineKm(center.lat, center.lng, xy[1], xy[0]) : Infinity);
     });
     state.distances = distances;
     return items.slice().sort((a, b) => distances.get(a.id) - distances.get(b.id) || a.id - b.id);
@@ -306,7 +367,10 @@
       const card = state.cardById.get(item.id);
       if (!card) return;
       const label = card.querySelector(".distance-text");
-      if (label) label.textContent = formatDistance(state.distances.get(item.id));
+      if (label) {
+        const text = formatDistance(state.distances.get(item.id));
+        if (label.textContent !== text) label.textContent = text;
+      }
     });
   }
 
@@ -319,12 +383,13 @@
     const newOrder = state.filtered.map((item) => item.id).join(",");
     if (oldOrder !== newOrder) {
       const list = $("photo-list");
-      const frag = document.createDocumentFragment();
-      state.filtered.forEach((item) => {
+      let next = list.firstElementChild;
+      for (const item of state.filtered) {
         const card = state.cardById.get(item.id);
-        if (card) frag.appendChild(card);
-      });
-      list.appendChild(frag);
+        if (!card) continue;
+        if (card === next) next = next.nextElementSibling;
+        else list.insertBefore(card, next);
+      }
     }
     const banner = $("sort-banner");
     banner.classList.add("is-live");
@@ -333,6 +398,8 @@
   }
 
   function scheduleDistanceUpdate() {
+    // Do not detach and reinsert hundreds of cards during a drag. Sort on moveend.
+    if (state.filtered.length > 120) return;
     const interval = 110;
     const elapsed = performance.now() - state.lastDistanceTick;
     if (elapsed >= interval) {
@@ -358,73 +425,671 @@
   }
 
   // =====================================================================
-  // Province / city / district lookup (lazy, cached by the local server)
-  // =====================================================================
+  // Place information is indexed locally. Only selected providers can receive coordinates.
+  const services = { amap: false, bdc: false };
+  const lookups = new Map();
+  let detailItem = null;
+  const pointKey = item => item.lat.toFixed(6) + "," + item.lon.toFixed(6);
+
+  function directionLabel(item) {
+    if (item.direction == null) return "";
+    const ref = { T: "真北", M: "磁北", "?": "基准未知" }[item.direction_ref];
+    const compass = ["北", "东北", "东", "东南", "南", "西南", "西", "西北"];
+    return compass[Math.round(item.direction / 45) % 8] + " " + Number(item.direction.toFixed(1)) + "° (" + ref + ")";
+  }
+
+  function nearbyLabel(place) {
+    return place.name + (place.distance_m == null ? "" : " 约 " + Math.round(place.distance_m) + " m");
+  }
+
   function paintLocationNode(node, entry) {
-    const status = entry ? entry.status : "loading";
-    node.classList.toggle("is-loading", status === "loading");
-    node.classList.toggle("is-error", status === "error");
-    let text;
-    let title;
-    if (status === "ready") {
-      const data = entry.data || {};
-      text = data.display || [data.country, data.province, data.city, data.district].filter(Boolean).join(" · ") || "已解析地区";
-      title = "行政区划由 BigDataCloud 逆地理编码估算，仅供参考";
-    } else if (status === "error") {
-      text = "地区暂不可用";
-      title = (entry.error || "地区解析服务暂时不可用") + "；打开照片弹窗时会再次尝试";
-    } else {
-      text = "正在获取所在地区…";
-      title = "正在根据经纬度解析国 / 省 / 市 / 区";
+    const item = state.items[Number(node.dataset.locationId)];
+    if (!item) return;
+    const data = entry?.data;
+    const busy = entry?.status === "loading";
+    const coordinates = item.lat.toFixed(6) + "°, " + item.lon.toFixed(6) + "°";
+    if (node.classList.contains("card-location")) {
+      node.classList.toggle("is-loading", busy);
+      node.classList.toggle("is-error", !!entry?.error);
+      const label = data?.display || (busy ? "正在查询地名…" : coordinates);
+      const nearest = data?.pois?.[0];
+      node.querySelector(".loc-text").textContent = item.gps_warning || label;
+      const nearby = node.parentElement?.querySelector(".card-nearby");
+      if (nearby) {
+        nearby.hidden = !nearest;
+        nearby.textContent = nearest ? "附近 · " + nearbyLabel(nearest) : "";
+      }
+      node.title = entry?.error || (data ? label + " · " + data.provider : "点开照片可查询街道和附近地标");
+      return;
     }
-    const target = node.classList.contains("card-location") ? node.querySelector(".loc-text") : node;
-    if (target && target.textContent !== text) target.textContent = text;
-    if (node.title !== title) node.title = title;
+
+    node.replaceChildren();
+    const line = (className, text) => {
+      const row = document.createElement("div");
+      row.className = className;
+      row.textContent = text;
+      node.appendChild(row);
+      return row;
+    };
+    const header = line("place-heading", "");
+    const label = document.createElement("span");
+    label.innerHTML = ICONS.pin;
+    label.append("拍摄位置");
+    header.appendChild(label);
+    if (!item.gps_warning) {
+      const source = entry?.failedSource || (services.amap ? "amap" : "photon");
+      const provider = { amap: "高德", photon: "Photon", bdc: "BigDataCloud" }[source];
+      const query = document.createElement("button");
+      query.type = "button";
+      query.className = "place-query";
+      query.disabled = busy;
+      query.textContent = busy ? "查询中…" : entry?.error ? "重试查询" : provider + " 查周边";
+      query.title = "将此坐标发送给 " + provider + " 查询周边地点";
+      query.onclick = event => {
+        // Repainting the pending state replaces the button before Leaflet handles the click.
+        event.stopPropagation();
+        ensureLocation(item.id, source, true);
+      };
+      if (busy || entry?.error || data?.source !== source) header.appendChild(query);
+      else header.append(data.provider);
+    }
+    line("place-address", data?.display || coordinates);
+    if (data) {
+      const address = [data.township, [data.street, data.house].filter(Boolean).join(""),
+        data.neighborhood, data.building, data.business].filter(t => t && !data.display.includes(t));
+      if (address.length) line("place-context", [...new Set(address)].join(" · "));
+      const near = [...(data.pois || []), ...(data.areas || []), ...(data.roads || [])];
+      const unique = near.filter((row, i) => near.findIndex(other => other.name === row.name) === i);
+      if (unique.length) line("place-nearby", "附近 · " + unique.slice(0, 3).map(nearbyLabel).join("　"));
+    } else if (!busy && !entry?.error && !item.gps_warning) {
+      line("place-context", "查询周边时会发送此坐标");
+    }
+    const readings = [item.accuracy_m ? "水平误差约 " + item.accuracy_m + " m" : "",
+      directionLabel(item), item.altitude == null ? "" : "海拔 " + item.altitude + " m"].filter(Boolean);
+    if (readings.length) line("place-readings", readings.join("　"));
+    if (item.gps_warning || entry?.error) line("place-error", item.gps_warning || entry.error);
+  }
+
+  function showLocation(node, item) {
+    node.dataset.locationId = item.id;
+    paintLocationNode(node, state.locations.get(item.id));
   }
 
   function updateLocationViews(id) {
     const entry = state.locations.get(id);
-    document.querySelectorAll('[data-location-id="' + id + '"]').forEach((node) => paintLocationNode(node, entry));
+    const card = state.cardById.get(id);
+    if (card) paintLocationNode(card.querySelector(".card-location"), entry);
+    for (const node of [$("lb-place"), $("amap-place"), $("amap-photo").querySelector(".place-summary")]) {
+      if (node?.dataset.locationId === String(id)) paintLocationNode(node, entry);
+    }
+    if (detailItem?.id === id && $("geo-dialog").open) renderDetail();
+    const marker = state.markers.get(id);
+    if (marker?.isPopupOpen()) {
+      const node = marker.getPopup().getElement()?.querySelector(".place-summary");
+      if (node) paintLocationNode(node, entry);
+      requestAnimationFrame(() => ensurePopupInView(marker));
+    }
   }
 
-  function ensureLocation(id) {
-    const token = state.token;
-    let entry = state.locations.get(id);
-    if (entry && entry.status === "ready") return Promise.resolve(entry.data);
-    if (entry && entry.status === "loading") return entry.promise;
-    entry = { status: "loading", data: null, error: null, promise: null };
-    state.locations.set(id, entry);
-    updateLocationViews(id);
-    entry.promise = (async () => {
-      try {
-        const res = await fetch("/api/location/" + encodeURIComponent(token) + "/" + encodeURIComponent(id), { cache: "no-store" });
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok || data.ok === false) throw new Error(data.error || ("HTTP " + res.status));
-        if (state.token !== token) return null;
-        entry.status = "ready";
-        entry.data = data;
-        entry.error = null;
-      } catch (err) {
-        if (state.token !== token) return null;
-        entry.status = "error";
-        entry.error = err && err.message ? err.message : "地区解析失败";
-      } finally {
-        entry.promise = null;
-      }
-      updateLocationViews(id);
-      return entry.data;
-    })();
-    return entry.promise;
+  async function geoRequest(action, payload, signal) {
+    const response = await fetch("/api/geo/" + action, {
+      signal, method: "POST", headers: { "Content-Type": "application/json", "X-Photo-Atlas": "1" },
+      body: JSON.stringify(payload),
+    });
+    if (!response.ok) throw new Error((await response.json()).error || "地图查询失败");
+    return action === "map" ? response.blob() : response.json();
   }
+
+  function ensureLocation(id, source = $("geo-mode").value, manual = false) {
+    const item = state.items[id];
+    const token = state.token;
+    const existing = state.locations.get(id);
+    if (!item || item.gps_warning || source === "local" ||
+        (!manual && existing?.data && (existing.data.source === source || source === "bdc"))) return;
+    const key = token + ":" + source + ":" + pointKey(item);
+    if (lookups.has(key)) return lookups.get(key);
+    if (!manual && (existing?.manual || existing?.error && existing.failedSource === source)) return;
+    const peers = state.byPoint.get(pointKey(item));
+    const request = geoRequest("query", { token, id, source })
+      .then(data => {
+        if (token !== state.token) return;
+        peers.forEach(peer => {
+          if (state.locations.get(peer)?.pending !== key) return;
+          state.locations.set(peer, { status: "ready", data, manual });
+          updateLocationViews(peer);
+        });
+      })
+      .catch(err => {
+        if (token !== state.token) return;
+        peers.forEach(peer => {
+          const prev = state.locations.get(peer);
+          if (prev?.pending !== key) return;
+          state.locations.set(peer, { status: "error", data: prev.data, error: err.message, failedSource: source });
+          updateLocationViews(peer);
+        });
+      })
+      .finally(() => lookups.delete(key));
+    lookups.set(key, request);
+    peers.forEach(peer => {
+      state.locations.set(peer, { status: "loading", pending: key, data: state.locations.get(peer)?.data });
+      updateLocationViews(peer);
+    });
+    return request;
+  }
+
+  function section(parent, title, rows) {
+    const visible = rows.filter(([, value]) => value != null && value !== "");
+    if (!visible.length) return;
+    const heading = document.createElement("h3");
+    heading.textContent = title;
+    const dl = document.createElement("dl");
+    visible.forEach(([label, value]) => {
+      const dt = document.createElement("dt");
+      const dd = document.createElement("dd");
+      dt.textContent = label;
+      dd.textContent = value;
+      dl.append(dt, dd);
+    });
+    parent.append(heading, dl);
+  }
+
+  function renderDetail() {
+    const item = detailItem;
+    const entry = state.locations.get(item.id);
+    const data = entry?.data || {};
+    const busy = entry?.status === "loading";
+    $("geo-address").textContent = data.display || (busy ? "正在解析位置…" : "原始 GPS 坐标");
+    $("geo-provider").textContent = data.provider ?
+      data.provider + " · " + (data.fetched_at || "").slice(0, 10) :
+      item.lat.toFixed(6) + "°, " + item.lon.toFixed(6) + "°";
+    $("geo-amap").disabled = $("geo-photon").disabled = !!item.gps_warning || busy;
+    $("geo-retry").hidden = !entry?.error;
+    $("geo-amap").textContent = services.amap ? "高德查周边" : "配置高德";
+    $("geo-map").disabled = !!item.gps_warning;
+    $("geo-open").hidden = !!item.gps_warning;
+    $("geo-open").href = "https://uri.amap.com/marker?coordinate=wgs84&callnative=0&name=" +
+      encodeURIComponent("拍摄位置") + "&position=" + item.lon.toFixed(6) + "," + item.lat.toFixed(6);
+    showGeoMessage(item.gps_warning || entry?.error || (busy ? "正在查询周边…" : ""));
+    const local = $("geo-local");
+    local.replaceChildren();
+    section(local, "地址参考", [
+      ["街道 / 乡镇", data.township], ["道路与门牌", [data.street, data.house].filter(Boolean).join(" ")],
+      ["社区", data.neighborhood], ["建筑", data.building], ["商圈", data.business],
+    ]);
+    for (const [key, title] of [["areas", "周边区域"], ["pois", "附近地标"], ["roads", "附近道路"]]) {
+      section(local, title, (data[key] || []).map(row => [
+        row.name, [row.type, row.distance_m == null ? "距离未知" : "约 " + row.distance_m + " m"].filter(Boolean).join(" · "),
+      ]));
+    }
+    const meta = $("geo-metadata");
+    meta.replaceChildren();
+    section(meta, "原始定位 · EXIF", [
+      ["经纬度", item.lat.toFixed(8) + ", " + item.lon.toFixed(8)],
+      ["坐标基准", item.datum || "未写入，按 WGS-84 显示"],
+      ["水平误差", item.accuracy_m ? item.accuracy_m + " m" : "设备未记录"],
+      ["海拔", item.altitude == null ? "" : item.altitude + " m"], ["拍摄朝向", directionLabel(item)],
+      ["移动速度", item.speed_kmh == null ? "" : item.speed_kmh + " km/h"],
+      ["GPS 时间", item.gps_utc], [item.time_source || "文件时间", photoTime(item)],
+      ["日期提示", item.date_warning], ["设备", item.camera],
+    ]);
+  }
+
+  function showGeoMessage(message) {
+    $("geo-message").textContent = message;
+    $("geo-message").hidden = !message;
+  }
+
+  // AMap supplies a single image per viewport. Keep the displayed and requested
+  // centres separate so another drag can begin while the network is catching up.
+  const streetCanvas = $("geo-canvas");
+  const streetFrames = new Map();
+  let streetItem = null;
+  let streetView = null;
+  let displayedView = null;
+  let streetRequest = null;
+  let streetTimer = 0;
+  let drag = null;
+
+  function cancelStreetRequest() {
+    clearTimeout(streetTimer);
+    streetRequest?.abort();
+    streetRequest = null;
+  }
+
+  function clearStreetFrames() {
+    for (const url of streetFrames.values()) URL.revokeObjectURL(url);
+    streetFrames.clear();
+  }
+
+  function hideAmap() {
+    cancelStreetRequest();
+    streetItem = streetView = displayedView = drag = null;
+    $("geo-map-box").hidden = true;
+    delete $("amap-place").dataset.locationId;
+    $("geo-map-box").classList.remove("has-frame");
+    streetCanvas.querySelectorAll(".old-street-frame").forEach(node => node.remove());
+    const img = $("geo-map-image");
+    img.hidden = true;
+    img.removeAttribute("src");
+    img.style.transform = "";
+    markBasemap(state.basemap);
+    document.querySelector(".sort-title").textContent = "按距地图中心由近到远";
+  }
+
+  function streetControls() {
+    $("geo-level").textContent = streetView.zoom + " 级";
+    $("geo-in").disabled = streetView.zoom >= 17;
+    $("geo-out").disabled = streetView.zoom <= 3;
+  }
+
+  function previewStreet(x = 0, y = 0, animate = false) {
+    if (!displayedView || displayedView.id !== streetView.id) return;
+    const img = $("geo-map-image");
+    const scale = 2 ** (streetView.zoom - displayedView.zoom);
+    const dx = (displayedView.dx * scale - streetView.dx) * displayedView.px + x;
+    const dy = (displayedView.dy * scale - streetView.dy) * displayedView.py + y;
+    img.style.transition = animate && !reduceMotion.matches ? "transform 150ms ease-out" : "none";
+    img.style.transform = "translate3d(" + dx + "px," + dy + "px,0) scale(" + scale + ")";
+  }
+
+  async function loadStreetFrame(view, key) {
+    const controller = new AbortController();
+    streetRequest = controller;
+    let url = streetFrames.get(key);
+    const cached = !!url;
+    try {
+      if (!cached) {
+        const blob = await geoRequest("map", view, controller.signal);
+        if (controller.signal.aborted) return;
+        url = URL.createObjectURL(blob);
+      }
+      const next = new Image();
+      next.alt = "高德地图上的拍摄位置";
+      next.draggable = false;
+      next.src = url;
+      await next.decode();
+      if (controller.signal.aborted || view !== streetView) return;
+      streetFrames.delete(key);
+      streetFrames.set(key, url);
+      if (streetFrames.size > 8) {
+        const oldest = streetFrames.keys().next().value;
+        URL.revokeObjectURL(streetFrames.get(oldest));
+        streetFrames.delete(oldest);
+      }
+      next.id = "geo-map-image";
+      const previous = $("geo-map-image");
+      previous.replaceWith(next);
+      if (!reduceMotion.matches && displayedView?.id === view.id && previous.src !== next.src) {
+        previous.removeAttribute("id");
+        previous.className = "old-street-frame";
+        streetCanvas.insertBefore(previous, next);
+        const blend = next.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 130 });
+        blend.onfinish = blend.oncancel = () => previous.remove();
+      }
+      displayedView = { ...view, px: next.clientWidth / view.width, py: next.clientHeight / view.height };
+      $("geo-map-box").classList.add("has-frame");
+      $("geo-progress").hidden = true;
+    } catch (err) {
+      if (controller.signal.aborted || view !== streetView) return;
+      if (displayedView?.id === view.id) {
+        streetView = displayedView;
+        previewStreet(0, 0, true);
+        streetControls();
+      } else {
+        $("geo-map-box").classList.remove("has-frame");
+        $("geo-map-image").hidden = true;
+        displayedView = null;
+      }
+      $("geo-progress").textContent = err.message + " · 点击回到照片重试";
+      $("geo-progress").hidden = false;
+    } finally {
+      if (url && !cached && streetFrames.get(key) !== url) URL.revokeObjectURL(url);
+      if (streetRequest === controller) streetRequest = null;
+    }
+  }
+
+  function viewAmap(item, zoom = 17, dx = 0, dy = 0, debounce = false) {
+    if (!services.amap) return openSettings();
+    if (!item) return showToast("请先选择一张含 GPS 的照片");
+    if (item.gps_warning) return showToast(item.gps_warning, "error");
+    cancelStreetRequest();
+    drag = null;
+    if (sdk.active) leaveInteractive();
+    streetItem = item;
+    $("geo-map-box").hidden = false;
+    $("geo-map-image").classList.toggle("previous-photo", !!displayedView && displayedView.id !== item.id);
+    markBasemap(null);
+    document.querySelector(".sort-title").textContent = "按距全图中心由近到远";
+    $("amap-detail").textContent = item.name + "　›";
+    if ($("amap-place").dataset.locationId !== String(item.id)) {
+      showLocation($("amap-place"), item);
+      ensureLocation(item.id);
+    }
+    $("geo-level").textContent = zoom + " 级";
+    const width = Math.min(1024, Math.max(128, streetCanvas.clientWidth));
+    const height = Math.min(1024, Math.max(128, streetCanvas.clientHeight));
+    const view = { token: state.token, id: item.id, zoom, dx: Math.round(dx), dy: Math.round(dy), width, height };
+    const key = [view.token, pointKey(item), zoom, view.dx, view.dy, width, height].join("/");
+    streetView = view;
+    streetControls();
+    previewStreet(0, 0, displayedView?.zoom !== zoom);
+    $("geo-progress").textContent = displayedView?.id === item.id ? "正在更新街区图…" : "正在加载高德街区图…";
+    $("geo-progress").hidden = streetFrames.has(key);
+    if (debounce && !streetFrames.has(key)) {
+      streetTimer = setTimeout(() => loadStreetFrame(view, key), 120);
+    } else {
+      loadStreetFrame(view, key);
+    }
+  }
+
+  function zoomStreet(delta) {
+    const { zoom, dx, dy } = streetView;
+    const level = Math.max(3, Math.min(17, zoom + delta));
+    if (level === zoom) return;
+    const factor = 2 ** (level - zoom);
+    viewAmap(streetItem, level, dx * factor, dy * factor, true);
+  }
+
+  streetCanvas.onpointerdown = e => {
+    if (e.button !== 0 || !e.isPrimary || !displayedView || displayedView.id !== streetView.id) return;
+    cancelStreetRequest();
+    displayedView.px = $("geo-map-image").clientWidth / displayedView.width;
+    displayedView.py = $("geo-map-image").clientHeight / displayedView.height;
+    streetCanvas.setPointerCapture(e.pointerId);
+    drag = { x: e.clientX, y: e.clientY, pointerId: e.pointerId };
+  };
+  streetCanvas.onpointermove = e => {
+    if (drag?.pointerId === e.pointerId) previewStreet(e.clientX - drag.x, e.clientY - drag.y);
+  };
+  streetCanvas.onpointerup = e => {
+    if (drag?.pointerId !== e.pointerId) return;
+    const x = drag.x - e.clientX, y = drag.y - e.clientY;
+    drag = null;
+    if (!x && !y && streetView.zoom === displayedView.zoom &&
+        streetView.dx === displayedView.dx && streetView.dy === displayedView.dy) return;
+    const { zoom, dx, dy } = streetView;
+    viewAmap(streetItem, zoom, dx + x / displayedView.px, dy + y / displayedView.py, true);
+  };
+  streetCanvas.onlostpointercapture = e => {
+    if (drag?.pointerId !== e.pointerId) return;
+    const { zoom, dx, dy } = streetView;
+    viewAmap(streetItem, zoom, dx, dy, true);
+  };
+
+  function openDetail(item) {
+    detailItem = item;
+    $("geo-title").textContent = item.name;
+    $("geo-thumb").src = imageUrl(item.id, "thumb");
+    renderDetail();
+    $("geo-dialog").showModal();
+    $("geo-dialog").querySelector(".geo-scroll").scrollTop = 0;
+  }
+
+  $("geo-dialog").addEventListener("close", () => { detailItem = null; });
+  $("geo-focus").onclick = () => {
+    const id = detailItem.id;
+    if (streetItem) hideAmap();
+    $("geo-dialog").close();
+    closeLightbox();
+    focusPhoto(id);
+  };
+  $("lb-geo").onclick = () => openDetail(state.lbList[state.lbIndex]);
+  $("geo-retry").onclick = () => ensureLocation(detailItem.id, state.locations.get(detailItem.id).failedSource, true);
+  $("geo-photon").onclick = () => ensureLocation(detailItem.id, "photon", true);
+  $("geo-amap").onclick = () => services.amap ? ensureLocation(detailItem.id, "amap", true) : openSettings();
+  $("geo-map").onclick = () => {
+    if (!services.amap) return openSettings();
+    const item = detailItem;
+    $("geo-dialog").close();
+    closeLightbox();
+    viewAmap(item);
+  };
+  $("geo-hide").onclick = hideAmap;
+  $("geo-in").onclick = () => zoomStreet(1);
+  $("geo-out").onclick = () => zoomStreet(-1);
+  $("geo-center").onclick = () => viewAmap(streetItem);
+  $("amap-detail").onclick = () => openDetail(streetItem);
+  // Only numeric IDs and GPS point groups are sent to the separate SDK origin.
+  function sdkSend(type, data = {}) {
+    sdk.frame?.contentWindow.postMessage({ type, revision: sdk.revision, ...data }, sdk.origin);
+  }
+
+  function dismissPreview() {
+    $("amap-preview").hidden = true;
+    $("amap-photo").replaceChildren();
+    if (sdk.active) sdkSend("deselect");
+  }
+  $("amap-dismiss").onclick = dismissPreview;
+
+  function leaveInteractive(dispose = false) {
+    if (!sdk.active && !sdk.frame) return;
+    sdk.active = false;
+    ++sdk.revision;
+    clearTimeout(sdk.timer);
+    sdkSend("pause");
+    sdk.center = null;
+    sdk.locations.clear();
+    sdk.groups = [];
+    $("amap-stage").classList.remove("visible");
+    $("amap-stage").inert = true;
+    $("amap-status").hidden = true;
+    $("map").inert = false;
+    dismissPreview();
+    if (dispose || !sdk.loaded) {
+      sdk.frame?.remove();
+      sdk.frame = null;
+      sdk.ready = sdk.loaded = false;
+    }
+    markBasemap(state.basemap);
+    if (state.mapItems.length && sdk.refit) fitAll(state.mapItems, { animate: false });
+    sdk.refit = false;
+    updateFilterUI();
+    updateDistancesAndSort();
+    sendPrefetchActivity("idle");
+  }
+
+  function sdkFailed(message) {
+    leaveInteractive(true);
+    showToast(message || "高德地图未能加载，请检查网络、JS API 密钥及坐标转换额度", "error", 6000);
+  }
+
+  function sdkProgress(text) {
+    $("amap-status").textContent = text;
+    $("amap-status").hidden = false;
+    clearTimeout(sdk.timer);
+    sdk.timer = setTimeout(() => sdkFailed(), 18000);
+  }
+
+  function syncInteractive() {
+    ++sdk.revision;
+    dismissPreview();
+    const groups = new Map();
+    for (const item of state.mapItems) {
+      if (item.gps_warning) continue;
+      const key = pointKey(item);
+      if (!groups.has(key)) groups.set(key, { key, lat: item.lat, lon: item.lon, ids: [] });
+      groups.get(key).ids.push(item.id);
+    }
+    sdk.groups = [...groups.values()];
+    sdk.pending = true;
+    sdk.locations.clear();
+    sdkProgress(sdk.ready ? "正在定位 " + groups.size + " 个拍摄地点…" : "正在连接高德地图…");
+    if (sdk.ready) sdkSend("display", { groups: sdk.groups });
+  }
+
+  async function enterInteractive() {
+    if (!services.amap_js) return openSettings();
+    if (sdk.active) return;
+    if (!state.mapItems.some(item => !item.gps_warning)) return showToast("当前没有可用于高德地图的 GPS 坐标");
+    if (streetItem) hideAmap();
+    map.closePopup();
+    ++focusRevision;
+    sdk.active = true;
+    markBasemap("amap");
+    sendPrefetchActivity("hidden");
+    syncInteractive();
+    if (sdk.frame) return;
+    const request = ++sdk.request;
+    try {
+      const { url } = await geoRequest("interactive", {});
+      if (!sdk.active || request !== sdk.request) return;
+      sdk.origin = new URL(url).origin;
+      const frame = document.createElement("iframe");
+      frame.title = "高德交互地图";
+      frame.sandbox = "allow-scripts allow-same-origin";
+      frame.referrerPolicy = "no-referrer";
+      frame.src = url + "#" + location.origin;
+      sdk.frame = frame;
+      $("amap-stage").append(frame);
+    } catch (err) {
+      if (sdk.active && request === sdk.request) sdkFailed(err.message);
+    }
+  }
+
+  function sdkEscape() {
+    if (!$("amap-preview").hidden) dismissPreview();
+    else leaveInteractive();
+  }
+
+  function validPosition(p) {
+    return Array.isArray(p) && p.length === 2 && p.every(Number.isFinite) &&
+      Math.abs(p[0]) <= 180 && Math.abs(p[1]) <= 90;
+  }
+
+  window.addEventListener("message", event => {
+    if (!sdk.active || !sdk.frame || event.source !== sdk.frame.contentWindow || event.origin !== sdk.origin) return;
+    const msg = event.data;
+    if (!msg) return;
+    if (msg.type === "ready" && !sdk.ready) {
+      sdk.ready = true;
+      sdkSend("display", { groups: sdk.groups });
+      return;
+    }
+    if (msg.type === "error" && (!sdk.ready || msg.revision === sdk.revision)) return sdkFailed();
+    if (msg.type === "loaded") sdk.loaded = true;
+    else if (msg.revision !== sdk.revision) return;
+    if (msg.type === "progress") return sdkProgress("已转换 " + msg.done + " / " + msg.total + " 个地点");
+    if (msg.type === "points") {
+      if (!Array.isArray(msg.locations) || msg.locations.length !== sdk.groups.length ||
+          !msg.locations.every(validPosition)) return sdkFailed();
+      sdk.groups.forEach((group, i) => {
+        for (const id of group.ids) sdk.locations.set(id, msg.locations[i]);
+      });
+      sdk.pending = false;
+    }
+    if (validPosition(msg.center)) sdk.center = { lng: msg.center[0], lat: msg.center[1] };
+    if (sdk.pending || !sdk.loaded) return;
+    switch (msg.type) {
+      case "loaded":
+      case "points":
+        clearTimeout(sdk.timer);
+        $("amap-status").hidden = true;
+        $("amap-stage").inert = false;
+        $("map").inert = true;
+        $("amap-stage").classList.add("visible");
+        updateFilterUI();
+        if (state.mapItems.length > sdk.locations.size) {
+          showToast((state.mapItems.length - sdk.locations.size) + " 张照片坐标基准不明，已跳过");
+        }
+        updateDistancesAndSort();
+        break;
+      case "center": updateDistancesAndSort(); break;
+      case "close": dismissPreview(); break;
+      case "escape": sdkEscape(); break;
+      case "photo":
+        if (!sdk.locations.has(msg.id)) return;
+        if (state.clusterFilter && !state.clusterFilter.has(msg.id)) {
+          state.clusterFilter = null;
+          applyFilter({ rebuildMap: false });
+        }
+        focusPhoto(msg.id);
+        break;
+      case "cluster": {
+        if (!Array.isArray(msg.ids)) return;
+        const ids = msg.ids.filter(id => sdk.locations.has(id));
+        if (!ids.length) return;
+        dismissPreview();
+        state.clusterFilter = new Set(ids);
+        applyFilter({ rebuildMap: false });
+        if (window.innerWidth <= 880) setSidebarCollapsed(false);
+        scrollToResults();
+        break;
+      }
+    }
+  });
+  $("amap-view").onclick = enterInteractive;
+
+  async function configureInteractive(key, code) {
+    $("js-form").reset();
+    try {
+      Object.assign(services, await geoRequest("js-config", { key, code }));
+      leaveInteractive(true);
+      openSettings();
+      $("js-message").textContent = services.amap_js ? "已设置，打开地图时验证密钥。" : "已停用高德交互地图。";
+    } catch (err) {
+      $("js-message").textContent = err.message;
+    }
+  }
+  $("js-form").onsubmit = event => {
+    event.preventDefault();
+    configureInteractive($("js-key").value.trim(), $("js-code").value.trim());
+  };
+  $("js-clear").onclick = () => configureInteractive("", "");
+
+  function openSettings() {
+    $("js-state").textContent = services.amap_js ? "已配置交互地图" : "未配置 · 需要单独的 JS API 密钥";
+    $("js-clear").hidden = !services.amap_js;
+    $("js-message").textContent = "";
+    $("service-state").textContent = services.amap ? "已配置 Key，可在照片详情中查周边和查看街区图。" : "未配置 Web 服务 Key。";
+    $("amap-clear").hidden = !services.amap;
+    $("service-message").textContent = "";
+    for (const option of $("geo-mode").options) {
+      option.disabled = option.value !== "local" && !services[option.value];
+    }
+    if (!$("service-dialog").open) $("service-dialog").showModal();
+  }
+
+  async function configureAmap(key) {
+    $("amap-key").value = "";
+    try {
+      Object.assign(services, await geoRequest("config", { key }));
+      if (streetItem) hideAmap();
+      clearStreetFrames();
+      if (!services.amap && $("geo-mode").value === "amap") $("geo-mode").value = "local";
+      openSettings();
+      if (detailItem) renderDetail();
+      document.querySelectorAll(".place-summary[data-location-id]").forEach(node => {
+        paintLocationNode(node, state.locations.get(Number(node.dataset.locationId)));
+      });
+      $("service-message").textContent = services.amap ? "已设置，首次查询时验证 Key。" : "本次运行已停用高德 Web 服务。";
+    } catch (err) {
+      $("service-message").textContent = err.message;
+    }
+  }
+  $("amap-form").onsubmit = event => { event.preventDefault(); configureAmap($("amap-key").value.trim()); };
+  $("amap-clear").onclick = () => configureAmap("");
+  $("geo-settings").onclick = $("geo-config").onclick = openSettings;
+  $("service-dialog").onclose = () => { $("js-form").reset(); $("amap-key").value = ""; };
+  document.querySelectorAll("[data-close]").forEach(button => {
+    button.onclick = () => button.closest("dialog").close();
+  });
+  $("geo-mode").onchange = () => {
+    state.locations.forEach(entry => { entry.manual = false; });
+    if (state.activeId != null) ensureLocation(state.activeId);
+    if (state.locationObserver) {
+      state.locationObserver.disconnect();
+      state.cardById.forEach(card => state.locationObserver.observe(card));
+    }
+    if (detailItem) ensureLocation(detailItem.id);
+  };
 
   function initLocationObserver() {
     if (!("IntersectionObserver" in window)) return;
     state.locationObserver = new IntersectionObserver((entries) => {
       entries.forEach((entry) => {
-        if (!entry.isIntersecting) return;
+        if (!entry.isIntersecting || !entry.target.isConnected) return;
         const id = Number(entry.target.dataset.id);
-        const existing = state.locations.get(id);
-        if (!existing || existing.status === "error") ensureLocation(id);
+        ensureLocation(id);
       });
     }, { root: $("side-scroll"), rootMargin: "180px 0px", threshold: 0.01 });
   }
@@ -468,6 +1133,22 @@
   // =====================================================================
   // Markers, popups, list
   // =====================================================================
+  const gpsOverlay = L.layerGroup().addTo(map);
+
+  function drawGPS(item) {
+    gpsOverlay.clearLayers();
+    const point = [item.lat, item.lon];
+    if (item.accuracy_m && !item.gps_warning) {
+      L.circle(point, { radius: item.accuracy_m, color: "#087db7", weight: 1.7,
+        fillOpacity: 0.15, interactive: false, className: "gps-accuracy" }).addTo(gpsOverlay);
+    }
+    if (item.direction != null && item.direction_ref === "T" && !item.gps_warning) {
+      const icon = L.divIcon({ className: "gps-bearing", iconSize: [132, 132],
+        html: '<div style="transform:rotate(' + Number(item.direction) + 'deg)"></div>' });
+      L.marker(point, { icon, pane: "overlayPane", interactive: false, keyboard: false }).addTo(gpsOverlay);
+    }
+  }
+
   function makeMarker(item) {
     const icon = L.divIcon({
       className: "photo-pin-icon",
@@ -491,21 +1172,27 @@
       className: "photo-tip",
     });
     marker.bindPopup(() => buildPopup(item), {
-      maxWidth: 292,
-      minWidth: 292,
+      maxWidth: 332,
+      minWidth: 280,
       className: "photo-popup-shell",
       autoPanPadding: [36, 36],
       closeButton: true,
     });
     marker.on("popupopen", () => {
       setActive(item.id, true);
+      drawGPS(item);
+      if (map.getZoom() < 18) {
+        window.requestAnimationFrame(() => {
+          if (marker.isPopupOpen() && map.getZoom() < 18) focusPhoto(item.id);
+        });
+      }
       // MarkerCluster may open the popup while a zoom animation is still settling,
       // which can skip Leaflet's automatic pan. Re-check once layout/animation ends.
       window.setTimeout(() => ensurePopupInView(marker), 80);
       window.setTimeout(() => ensurePopupInView(marker), 380);
     });
     marker.on("popupclose", () => {
-      if (state.activeId === item.id) setActive(null, false);
+      if (state.activeId === item.id) { setActive(null, false); gpsOverlay.clearLayers(); }
     });
     return marker;
   }
@@ -572,53 +1259,28 @@
     rel.title = item.rel;
     body.append(name, rel);
 
-    const facts = document.createElement("div");
-    facts.className = "popup-facts";
+    const place = document.createElement("section");
+    place.className = "place-summary";
+    showLocation(place, item);
+    body.prepend(place);
 
-    function fact(iconMarkup, label, values) {
-      const row = document.createElement("div");
-      row.className = "fact";
-      const ic = document.createElement("span");
-      ic.className = "fact-icon";
-      ic.innerHTML = iconMarkup;
-      const fbody = document.createElement("div");
-      fbody.className = "fact-body";
-      const lab = document.createElement("span");
-      lab.className = "fact-label";
-      lab.textContent = label;
-      fbody.appendChild(lab);
-      values.forEach((v) => {
-        const val = v.node || document.createElement("span");
-        if (v.className) val.className = v.className;
-        if (!v.node) val.textContent = v.text;
-        fbody.appendChild(val);
-      });
-      row.append(ic, fbody);
-      return row;
-    }
-
-    const timeLabel = item.date_taken ? "拍摄时间" : "文件时间";
-    facts.appendChild(fact(ICONS.clock, timeLabel, [{ text: formatDateTimeLong(photoTime(item)) }]));
-    facts.appendChild(fact(ICONS.pin, "经纬度 · WGS-84", [
-      { text: formatDMS(item.lat, true) + "  " + formatDMS(item.lon, false), className: "fact-value mono" },
-      { text: item.lat.toFixed(6) + "°, " + item.lon.toFixed(6) + "°", className: "fact-decimal" },
-    ]));
-    const placeValue = document.createElement("span");
-    placeValue.className = "fact-value place-kind";
-    placeValue.dataset.locationId = String(item.id);
-    paintLocationNode(placeValue, state.locations.get(item.id));
-    facts.appendChild(fact(ICONS.globe, "所在地区 · 国 / 省 / 市 / 区", [{ node: placeValue, className: "fact-value place-kind" }]));
-    if (item.altitude !== null && item.altitude !== undefined) {
-      facts.appendChild(fact(ICONS.mountain, "海拔", [{ text: Number(item.altitude).toFixed(1) + " 米" }]));
-    }
-    body.appendChild(facts);
+    const time = document.createElement("div");
+    time.className = "popup-time";
+    time.textContent = (item.time_source || "文件时间") + " · " + formatDateTimeLong(photoTime(item));
+    body.appendChild(time);
+    const coords = document.createElement("div");
+    coords.className = "popup-coordinates";
+    coords.textContent = formatDMS(item.lat, true) + "  " + formatDMS(item.lon, false);
+    coords.title = item.lat.toFixed(8) + ", " + item.lon.toFixed(8);
+    body.appendChild(coords);
 
     const foot = document.createElement("div");
     foot.className = "popup-foot";
-    const chip = document.createElement("span");
-    chip.className = "datum-chip";
-    chip.textContent = "EXIF GPS";
-    chip.title = "坐标直接读取自照片 EXIF，采用 WGS-84 基准";
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = "popup-detail";
+    chip.textContent = "更多信息 ›";
+    chip.onclick = () => openDetail(item);
     const actions = document.createElement("div");
     actions.className = "popup-actions";
     const folderButton = document.createElement("button");
@@ -703,7 +1365,6 @@
       location.className = "card-location";
       location.dataset.locationId = String(item.id);
       location.innerHTML = ICONS.globe + '<span class="loc-text"></span>';
-      paintLocationNode(location, state.locations.get(item.id));
 
       const meta = document.createElement("div");
       meta.className = "card-meta";
@@ -719,7 +1380,10 @@
       distance.innerHTML = ICONS.near + '<span class="distance-text"></span>';
       distance.querySelector(".distance-text").textContent = formatDistance(state.distances.get(item.id));
       meta.append(date, distance);
-      body.append(nm, rel, location, meta);
+      const nearby = document.createElement("span");
+      nearby.className = "card-nearby";
+      body.append(nm, rel, location, nearby, meta);
+      showLocation(location, item);
 
       const arrow = document.createElement("span");
       arrow.innerHTML = ICONS.chevron;
@@ -747,23 +1411,46 @@
     if (markers.length) cluster.addLayers(markers);
   }
 
+  let focusRevision = 0;
   function focusPhoto(id) {
     const marker = state.markers.get(id);
     if (!marker) return;
+    if (sdk.active && !sdk.locations.has(id)) {
+      return showToast(state.items[id].gps_warning || "请等待高德坐标转换完成");
+    }
     if (window.innerWidth <= 880) setSidebarCollapsed(true);
-    setActive(id, true);
     map.closePopup();
+    setActive(id, true);
+    const item = state.items[id];
+    if (sdk.active) {
+      sdkSend("focus", { id });
+      $("amap-photo").replaceChildren(buildPopup(item));
+      $("amap-preview").hidden = false;
+      ensureLocation(id);
+      return;
+    }
+    if (streetItem) {
+      if (item.gps_warning) hideAmap();
+      else return viewAmap(item);
+    }
+    map.setView([item.lat, item.lon], Math.max(18, map.getZoom()), { animate: false });
+    const revision = ++focusRevision;
     cluster.zoomToShowLayer(marker, () => {
-      marker.openPopup();
+      if (revision === focusRevision && state.markers.get(id) === marker) marker.openPopup();
     });
   }
 
   function fitAll(items, options) {
+    if (sdk.active) {
+      dismissPreview();
+      sdkSend("fit");
+      return;
+    }
     const list = items || state.mapItems;
     const animate = !(options && options.animate === false);
     if (!list.length) return;
     if (list.length === 1) {
-      map.setView([list[0].lat, list[0].lon], 15, { animate: animate });
+      map.setView([list[0].lat, list[0].lon], 18, { animate: animate });
       return;
     }
     const bounds = L.latLngBounds(list.map((p) => [p.lat, p.lon]));
@@ -778,7 +1465,7 @@
 
   function updateFilterUI() {
     const total = state.items.length;
-    const mapTotal = state.mapItems.length;
+    const mapTotal = sdk.active && !sdk.pending ? sdk.locations.size : state.mapItems.length;
     const shown = state.filtered.length;
     const q = $("search-input").value.trim();
     const narrowedByCluster = !!state.clusterFilter;
@@ -811,11 +1498,15 @@
   }
 
   function applyFilter(options) {
+    if (streetItem) hideAmap();
     const opts = options || {};
     const tokens = $("search-input").value.trim().toLowerCase().split(/\s+/).filter(Boolean);
     const matched = state.items.filter((item) => {
       if (!tokens.length) return true;
+      const place = state.locations.get(item.id)?.data || {};
       const haystack = [
+        place.display, place.street, place.business, place.building, place.neighborhood, place.township,
+        ...[place.pois, place.areas, place.roads].flatMap(rows => (rows || []).map(row => row.name)),
         item.name, item.rel, item.date_taken || "", item.file_modified || "",
         item.camera || "", item.ext || "", formatDateTimeLong(photoTime(item)),
       ].join(" ").toLowerCase();
@@ -830,7 +1521,10 @@
     renderPhotoList(state.filtered);
     if (opts.rebuildMap !== false) rebuildMarkers(matched);
     updateFilterUI();
-    if (opts.fit && matched.length) fitAll(matched, { animate: opts.animateFit !== false });
+    if (sdk.active && opts.rebuildMap !== false) {
+      sdk.refit = true;
+      syncInteractive();
+    } else if (opts.fit && matched.length) fitAll(matched, { animate: opts.animateFit !== false });
   }
 
   let searchTimer = null;
@@ -874,18 +1568,39 @@
   // Basemap switch + tile retry
   // =====================================================================
   function setBasemap(name) {
-    if (name !== "streets" && name !== "satellite") return;
+    if (!["streets", "satellite", "hybrid"].includes(name)) return;
+    if (streetItem) hideAmap();
+    if (sdk.active) leaveInteractive();
     if (name === state.basemap) return;
-    const attached = map.hasLayer(currentBase) || state.basemapAttached;
-    if (map.hasLayer(currentBase)) map.removeLayer(currentBase);
-    currentBase = baseLayers[name];
+    const target = baseLayers[name === "hybrid" ? "satellite" : name];
     state.basemap = name;
-    state.tileErrors = 0;
+    state.failedBase = null;
+    state.referenceError = false;
     $("tile-warning").hidden = true;
-    if (attached) {
-      currentBase.addTo(map);
-      state.basemapAttached = true;
+    markBasemap(name);
+    if (!state.basemapAttached || target === pendingBase) return;
+    if (pendingBase) {
+      pendingBase.remove();
+      pendingBase = null;
+      $("basemap-switch").removeAttribute("aria-busy");
     }
+    // Satellite and hybrid share exactly the same imagery and DOM tiles.
+    if (target === currentBase) {
+      syncReferences();
+      return;
+    }
+    window.clearTimeout(retireTimer);
+    state.tileErrors = 0;
+    $("basemap-switch").setAttribute("aria-busy", "true");
+    currentBase.setZIndex(1);
+    pendingBase = target;
+    target.setZIndex(2).addTo(map);
+    target.getContainer().classList.add("map-incoming");
+    if (!target.isLoading()) finishBaseSwitch(target);
+  }
+  function markBasemap(name) {
+    $("amap-view").classList.toggle("active", name === "amap");
+    $("amap-view").setAttribute("aria-pressed", String(name === "amap"));
     document.querySelectorAll("[data-basemap]").forEach((btn) => {
       const on = btn.dataset.basemap === name;
       btn.classList.toggle("active", on);
@@ -898,7 +1613,9 @@
   $("retry-tiles").addEventListener("click", () => {
     state.tileErrors = 0;
     $("tile-warning").hidden = true;
+    if (state.failedBase) return setBasemap(state.failedBase);
     currentBase.redraw();
+    if (state.basemap === "hybrid") references.forEach((layer) => layer.redraw());
   });
 
   // =====================================================================
@@ -912,7 +1629,7 @@
     const center = map.getCenter();
     const size = map.getSize();
     const payload = {
-      state: document.hidden ? "hidden" : mode,
+      state: document.hidden || sdk.active || streetItem || state.basemap !== "streets" ? "hidden" : mode,
       token: state.token,
       center: [center.lat, center.lng],
       zoom: map.getZoom(),
@@ -1119,14 +1836,11 @@
     $("lb-name").textContent = item.name;
     $("lb-name").title = item.rel;
     $("lb-counter").textContent = (state.lbIndex + 1) + " / " + state.lbList.length;
-    $("lb-time").textContent = formatDateTimeLong(photoTime(item));
+    $("lb-time").textContent = (item.time_source || "文件时间") + " · " + formatDateTimeLong(photoTime(item));
     $("lb-coords").textContent = formatDMS(item.lat, true) + "  " + formatDMS(item.lon, false) + "  ·  " + item.lat.toFixed(6) + ", " + item.lon.toFixed(6);
-    const lbPlace = $("lb-place");
-    lbPlace.dataset.locationId = String(item.id);
-    paintLocationNode(lbPlace, state.locations.get(item.id));
+    showLocation($("lb-place"), item);
+    $("lb-place").parentElement.scrollTop = 0;
     ensureLocation(item.id);
-    $("lb-alt-wrap").hidden = item.altitude === null || item.altitude === undefined;
-    $("lb-alt").textContent = Number(item.altitude).toFixed(1) + " 米";
     $("lb-camera-wrap").hidden = !item.camera;
     $("lb-camera").textContent = item.camera || "";
     $("lb-path").textContent = item.rel;
@@ -1159,6 +1873,7 @@
   function closeLightbox() {
     if ($("lightbox").hidden) return;
     $("lightbox").hidden = true;
+    delete $("lb-place").dataset.locationId;
     state.lbSeq += 1;
     $("lb-img").removeAttribute("src");
     if (state.lbReturnFocus && typeof state.lbReturnFocus.focus === "function" && document.contains(state.lbReturnFocus)) {
@@ -1285,12 +2000,15 @@
   document.querySelectorAll("[data-report-close]").forEach((el) => el.addEventListener("click", closeReport));
 
   document.addEventListener("keydown", (event) => {
+    if (document.querySelector("dialog[open]")) return;
+    if (streetItem && event.key === "Escape") { hideAmap(); return; }
     if (!$("lightbox").hidden) {
       if (event.key === "Escape") { event.preventDefault(); closeLightbox(); }
       else if (event.key === "ArrowLeft") { event.preventDefault(); stepLightbox(-1); }
       else if (event.key === "ArrowRight") { event.preventDefault(); stepLightbox(1); }
       return;
     }
+    if (sdk.active && $("report-modal").hidden && event.key === "Escape") { sdkEscape(); return; }
     if (!$("report-modal").hidden && event.key === "Escape") {
       event.preventDefault();
       closeReport();
@@ -1399,6 +2117,11 @@
   }
 
   function resetForScan() {
+    if (sdk.active || sdk.frame) leaveInteractive(true);
+    if (streetItem) hideAmap();
+    clearStreetFrames();
+    gpsOverlay.clearLayers();
+    if (state.root && !state.preserveNextView) $("geo-mode").value = "local";
     window.clearTimeout(state.pollTimer);
     state.pollTimer = null;
     map.closePopup();
@@ -1411,6 +2134,7 @@
     state.cardById.clear();
     state.distances.clear();
     state.locations.clear();
+    $("geo-dialog").close();
     state.clusterFilter = null;
     state.cancelling = false;
     state.distances = new Map();
@@ -1519,6 +2243,15 @@
       if (data.token !== token) return;
       state.loadedToken = token;
       state.items = data.items || [];
+      Object.assign(services, data.services);
+      state.byPoint = new Map();
+      for (const item of state.items) {
+        if (item.gps_warning) continue;
+        const key = pointKey(item);
+        if (!state.byPoint.has(key)) state.byPoint.set(key, []);
+        state.byPoint.get(key).push(item.id);
+        if (data.places?.[item.id]) state.locations.set(item.id, { status: "ready", data: data.places[item.id] });
+      }
       state.unlocated = data.unlocated || [];
       state.root = data.root || state.root;
       if (data.root) $("folder-input").value = data.root;
@@ -1677,6 +2410,7 @@
       if (!res.ok) throw new Error("HTTP " + res.status);
       const s = await res.json();
       state.status = s;
+      Object.assign(services, s.services);
       if (s.root) {
         state.root = s.root;
         $("folder-input").value = s.root;

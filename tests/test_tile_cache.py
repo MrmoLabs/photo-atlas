@@ -9,6 +9,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -161,6 +162,39 @@ class TileCacheTests(unittest.TestCase):
             thread.join()
         self.assertEqual(len(fetcher.calls), 1)
         self.assertEqual((states.count("MISS"), states.count("HIT")), (1, 9))
+
+    def test_esri_layers_share_connection_until_close(self):
+        cache = self.new_cache(0, None)
+        with patch("urllib.request.getproxies", return_value={}), patch("http.client.HTTPSConnection") as factory:
+            conn = factory.return_value
+            response = conn.getresponse.return_value.__enter__.return_value
+            response.status = 200
+            response.will_close = False
+            response.headers.get_content_type.return_value = "image/png"
+            response.read.return_value = b"image"
+            for layer in ("satellite", "roads", "labels"):
+                self.assertEqual(cache.get(layer, 2, 1, 1)[0], b"image")
+            factory.assert_called_once_with("server.arcgisonline.com", timeout=10)
+            self.assertEqual(conn.request.call_count, 3)
+            conn.close.assert_not_called()
+            cache.close()
+            conn.close.assert_called_once()
+
+    def test_proxy_and_stale_connection_fallback(self):
+        cache = self.new_cache(0, None)
+        response = MagicMock()
+        response.headers.get_content_type.return_value = "image/png"
+        response.read.return_value = b"proxy"
+        with patch("urllib.request.urlopen") as fetch, patch("http.client.HTTPSConnection") as factory:
+            fetch.return_value.__enter__.return_value = response
+            with patch("urllib.request.getproxies", return_value={"https": "http://localhost"}):
+                self.assertEqual(cache.get("roads", 3, 4, 2)[0], b"proxy")
+                factory.assert_not_called()
+            with patch("urllib.request.getproxies", return_value={}):
+                factory.return_value.request.side_effect = ConnectionResetError()
+                self.assertEqual(cache.get("satellite", 3, 4, 2)[0], b"proxy")
+                factory.return_value.close.assert_called_once()
+            self.assertEqual(fetch.call_count, 2)
 
     def test_rejects_unknown_provider_and_invalid_coordinates(self):
         cache = self.new_cache(1000, FakeFetcher())
